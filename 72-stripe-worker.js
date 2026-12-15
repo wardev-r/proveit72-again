@@ -1005,19 +1005,17 @@ async function clearCreatorActiveRoom(env, creatorId, room) {
   }
 }
 
-// ─── Twilio voice — MVP: connect a caller to the creator's real phone ─────────
-// Phase 2: gate on payment before <Dial> (Stripe pre-pay or Twilio <Pay>).
+// ─── Twilio voice — pay-gated: no paid session, no <Dial> ────────────────────
+// The caller must enter the 6-digit access code issued after payment;
+// handleVoiceVerify checks the paid session before bridging. There is
+// deliberately no raw-forward test path in production (Fix 1, 2026-12-14).
 async function handleVoice(request, env) {
-  const url = new URL(request.url);
   const form = await request.formData();
   const called = form.get('To') || '';
   const xml = (body) => new Response(
     `<?xml version="1.0" encoding="UTF-8"?><Response>${body}</Response>`,
     { headers: { 'Content-Type': 'text/xml' } }
   );
-  // Escape hatch for a raw forward test (no pay gate): ?fwd=+1XXXXXXXXXX
-  const fwd = url.searchParams.get('fwd');
-  if (fwd) return xml(`<Say>Connecting you on 72.</Say><Dial callerId="${called}">${fwd}</Dial>`);
 
   // Pay-gate: ask for the 6-digit access code the caller received after paying.
   const creator = await findCreatorByTwilioNumber(env, called);

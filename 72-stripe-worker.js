@@ -11,7 +11,6 @@
  *
  * Routes:
  *   POST /create-checkout-session   Creator subscription signup
- *   POST /create-call-payment       Per-call payment with 28% platform fee
  *   POST /connect-onboard           Stripe Connect Express account creation
  *   GET  /dashboard-link            Stripe Express dashboard link
  *   GET  /creator/:id               Get creator profile (full record needs
@@ -54,8 +53,6 @@ export default {
 
       if (path === '/create-checkout-session' && request.method === 'POST') {
         result = await handleCheckout(request, env);
-      } else if (path === '/create-call-payment' && request.method === 'POST') {
-        result = await handleCallPayment(request, env);
       } else if (path === '/create-call-checkout' && request.method === 'POST') {
         result = await handleCallCheckout(request, env);
       } else if (path === '/create-vip-checkout' && request.method === 'POST') {
@@ -285,46 +282,12 @@ async function handleCheckout(request, env) {
   return { url: session.url, sessionId: session.id };
 }
 
-async function handleCallPayment(request, env) {
-  const { amountDollars, creatorStripeAccountId, description, callId, callerEmail } = await request.json();
-  if (!amountDollars || !creatorStripeAccountId) {
-    throw new Error('amountDollars and creatorStripeAccountId are required');
-  }
-  if (amountDollars < 5) {
-    throw new Error('Call amount must be at least $5');
-  }
-
-  const amountCents = Math.round(amountDollars * 100);
-  const feeCents = Math.round(amountCents * PLATFORM_FEE_PERCENT);
-  const creatorCents = amountCents - feeCents;
-
-  const paymentIntent = await stripe(env, 'POST', '/payment_intents', {
-    amount: amountCents,
-    currency: 'usd',
-    application_fee_amount: feeCents,
-    transfer_data: { destination: creatorStripeAccountId },
-    description: description || '72 call payment',
-    receipt_email: callerEmail || undefined,
-    metadata: {
-      call_id: callId || '',
-      creator_account: creatorStripeAccountId,
-      platform_fee_cents: feeCents,
-      creator_earnings_cents: creatorCents,
-    },
-  });
-
-  return {
-    clientSecret: paymentIntent.client_secret,
-    paymentIntentId: paymentIntent.id,
-    breakdown: {
-      total: amountDollars,
-      platformFee: (feeCents / 100).toFixed(2),
-      creatorEarning: (creatorCents / 100).toFixed(2),
-      platformPercent: 28,
-      creatorPercent: 72,
-    },
-  };
-}
+// Fix 5 (2026-12-16): the legacy POST /create-call-payment route and its
+// handleCallPayment handler were deleted. The route trusted any
+// creatorStripeAccountId in the request body and created a PaymentIntent with
+// no onboarding or creator-exists check. No page in src/*.html calls it —
+// the live paid-call flow is /create-call-checkout (call-first.html). The
+// route now falls through to 404.
 
 // Resolve a creator by public handle: try it as a userId first, then match username.
 async function resolveCreatorByHandle(env, handle) {
@@ -352,7 +315,8 @@ async function handleCallInfo(request, env, path) {
     name: c.displayName || c.username || 'a 72 creator',
     pricePerCall: Math.max(5, Number(c.pricePerCall) || 5),
     isOnline: c.isOnline !== false,
-    ready: !!(c.stripeAccountId && c.chargesEnabled !== false),
+    // Fix 3: fail closed — a missing chargesEnabled is not ready (matches checkout).
+    ready: !!(c.stripeAccountId && c.chargesEnabled === true),
     // Delivery mode: 'frontdesk' = we call the caller (needs their number); else the
     // proven 'code' dial-in. Default is always the safe 'code' path.
     callMode: c.callMode === 'frontdesk' ? 'frontdesk' : 'code',
@@ -379,8 +343,16 @@ async function handleCallCheckout(request, env) {
   // Direct-charge path: a member flagged allowDirectCharge (with no Connect account)
   // takes a paid call WITHOUT Stripe Connect — the charge lands in the platform's own
   // Stripe. Used to prove the phone flow without onboarding. Real creators use Connect.
-  const directCharge = creator.allowDirectCharge === true && !creator.stripeAccountId;
-  if (!directCharge && (!creator.stripeAccountId || creator.chargesEnabled === false)) {
+  // Fix 3 (2026-12-16): fail closed. (a) The direct-charge path is test-mode only —
+  // a live KV flag must never route production money into the platform account. It
+  // requires a Stripe test key (sk_test_…) or the operator-set ALLOW_DIRECT_CHARGE
+  // secret; with live keys the flag is ignored. (b) A Connect creator must have
+  // chargesEnabled === true; a missing field (webhook never arrived) is NOT enabled.
+  const directChargeAllowed =
+    (typeof env.STRIPE_SECRET_KEY === 'string' && env.STRIPE_SECRET_KEY.startsWith('sk_test_')) ||
+    env.ALLOW_DIRECT_CHARGE === 'true';
+  const directCharge = directChargeAllowed && creator.allowDirectCharge === true && !creator.stripeAccountId;
+  if (!directCharge && (!creator.stripeAccountId || creator.chargesEnabled !== true)) {
     throw new Error('This creator has not finished payout setup yet');
   }
 
@@ -534,7 +506,8 @@ async function handleVipCheckout(request, env) {
 
   const creator = await getCreator(env, cfg.creatorId);
   if (!creator) throw new Error('Promo creator not found');
-  if (!creator.stripeAccountId || creator.chargesEnabled === false) {
+  // Fix 3: fail closed — same rule as call checkout; missing chargesEnabled refuses.
+  if (!creator.stripeAccountId || creator.chargesEnabled !== true) {
     throw new Error('This creator has not finished payout setup yet');
   }
 
@@ -908,15 +881,21 @@ async function handleCreatorRoute(request, env, path) {
 // ─── Webhook ──────────────────────────────────────────────────────────────────
 
 async function handleWebhook(request, env) {
+  // Fix 4 (2026-12-16): signature verification is unconditional. The raw body is
+  // read first (the HMAC covers the exact bytes), and the request is rejected
+  // with 400 when the webhook secret is not configured, the signature header is
+  // missing, the signature does not verify, or its timestamp is outside the
+  // 5-minute tolerance (replay window). Nothing is parsed or processed before
+  // verification passes.
   const body = await request.text();
   const sig = request.headers.get('stripe-signature');
 
-  // Signature verification using HMAC-SHA256
-  if (env.STRIPE_WEBHOOK_SECRET && sig) {
-    const valid = await verifyWebhookSignature(body, sig, env.STRIPE_WEBHOOK_SECRET);
-    if (!valid) {
-      return new Response('Invalid signature', { status: 400 });
-    }
+  if (!env.STRIPE_WEBHOOK_SECRET || !sig) {
+    return new Response('Webhook signature verification required', { status: 400 });
+  }
+  const valid = await verifyWebhookSignature(body, sig, env.STRIPE_WEBHOOK_SECRET);
+  if (!valid) {
+    return new Response('Invalid signature', { status: 400 });
   }
 
   let event;
@@ -948,13 +927,38 @@ async function handleWebhook(request, env) {
   });
 }
 
+// Stripe signature scheme: header "t=<unix>,v1=<hex>[,v1=<hex>…]"; the signed
+// payload is `${t}.${rawBody}`, HMAC-SHA256 keyed with the webhook secret.
+// Fix 4: reject when t/v1 are missing or malformed, when the timestamp is more
+// than 5 minutes from now in either direction (replay / clock-skew guard), and
+// compare signatures in constant time. Multiple v1 values (secret rotation)
+// are accepted if any one matches.
+const WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS = 300; // 5 minutes, Stripe's default
+
+function timingSafeEqualHex(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
 async function verifyWebhookSignature(payload, sigHeader, secret) {
-  const parts = Object.fromEntries(
-    sigHeader.split(',').map(p => p.split('='))
-  );
-  const timestamp = parts.t;
-  const expectedSig = parts.v1;
-  if (!timestamp || !expectedSig) return false;
+  let timestamp = null;
+  const signatures = [];
+  for (const part of sigHeader.split(',')) {
+    const eq = part.indexOf('=');
+    if (eq === -1) continue;
+    const key = part.slice(0, eq).trim();
+    const value = part.slice(eq + 1).trim();
+    if (key === 't') timestamp = value;
+    else if (key === 'v1') signatures.push(value);
+  }
+  if (!timestamp || signatures.length === 0) return false;
+
+  const ts = Number(timestamp);
+  if (!Number.isFinite(ts)) return false;
+  const now = Math.floor(Date.now() / 1000);
+  if (Math.abs(now - ts) > WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS) return false;
 
   const signedPayload = `${timestamp}.${payload}`;
   const key = await crypto.subtle.importKey(
@@ -964,7 +968,7 @@ async function verifyWebhookSignature(payload, sigHeader, secret) {
   const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(signedPayload));
   const computed = Array.from(new Uint8Array(sig))
     .map(b => b.toString(16).padStart(2, '0')).join('');
-  return computed === expectedSig;
+  return signatures.some((expected) => timingSafeEqualHex(computed, expected));
 }
 
 async function onCheckoutComplete(session, env) {

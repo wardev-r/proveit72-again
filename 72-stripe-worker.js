@@ -22,6 +22,11 @@
  *   POST /creator/:id/token         Mint/rotate a creator token (owner key)
  *   GET  /creators                  List all creators (owner only)
  *   POST /webhook                   Stripe webhook handler
+ *   POST /membership/start          "Keep it" trial signup (Fix 7, no card)
+ *   POST /membership/keep-it        Keep it: setup-mode card collection (auth)
+ *   POST /membership/cancel         One-tap cancel (auth)
+ *   GET  /membership/status         Membership state for the dashboard (auth)
+ *   scheduled()                     Daily reminder cron (Fix 7)
  */
 
 const STRIPE_API = 'https://api.stripe.com/v1';
@@ -32,6 +37,12 @@ const PLATFORM_FEE_PERCENT = 0.28;   // platform keeps 28%, creators keep 72%
 const PRODUCT_NAME = '72 Membership'; // created inline per-mode; no pre-made product id needed
 const SUBSCRIPTION_AMOUNT_CENTS = 720; // $7.20/month
 const TRIAL_DAYS = 30;
+// Fix 7 ("Keep it", Rob 2026-12-14): the trial CANCELS by default at day 30
+// unless the member taps Keep it. Nobody is charged for forgetting.
+const GRACE_DAYS = 7;            // number/link held after pause
+const RELEASE_AFTER_DAYS = 30;   // paused this long -> released (number freed)
+const DAY_MS = 86400000;
+const PAUSED_CALLER_MESSAGE = 'This line is paused right now. No charge was made.';
 
 export default {
   async fetch(request, env, ctx) {
@@ -59,6 +70,14 @@ export default {
         result = await handleVipCheckout(request, env);
       } else if (path.startsWith('/vip/') && request.method === 'GET') {
         result = await handleVipStatus(env, path.slice('/vip/'.length));
+      } else if (path === '/membership/start' && request.method === 'POST') {
+        result = await handleMembershipStartV2(request, env);
+      } else if (path === '/membership/keep-it' && request.method === 'POST') {
+        result = await handleMembershipKeepIt(request, env);
+      } else if (path === '/membership/cancel' && request.method === 'POST') {
+        result = await handleMembershipCancel(request, env);
+      } else if (path === '/membership/status' && request.method === 'GET') {
+        result = await handleMembershipStatus(request, env, url);
       } else if (path === '/membership-start' && request.method === 'POST') {
         result = await handleMembershipStart(request, env);
       } else if (path === '/membership-confirm' && request.method === 'POST') {
@@ -106,8 +125,17 @@ export default {
       return json(result, 200, corsHeaders);
     } catch (err) {
       console.error('Worker error:', err.message);
+      // Membership auth/paygate refusals carry a real status (401/403) via
+      // HttpError (Fix 2 class; Fix 7's httpError factory now aliases it).
       return json({ error: err.message }, err.status || 500, corsHeaders);
     }
+  },
+
+  // Fix 7: daily reminder cron (wrangler [triggers] crons — see report).
+  // event.scheduledTime is honored so the harness can drive fake days.
+  async scheduled(event, env, ctx) {
+    const now = (event && event.scheduledTime) || Date.now();
+    await runMembershipCron(env, now);
   },
 };
 
@@ -226,6 +254,17 @@ async function mintCreatorTokenRecord(creator) {
   return { token, record };
 }
 
+// Composition seam (Fix 2 issuance x Fix 7 lifecycle): mint-if-missing for
+// flows that have already verified the member (a Stripe session or live
+// subscription check). Persists and returns the plaintext exactly once;
+// an existing token is never rotated or re-shown here.
+async function issueCreatorTokenIfMissing(env, record) {
+  if (record.creatorTokenHash) return { record };
+  const { token, record: minted } = await mintCreatorTokenRecord(record);
+  await putCreator(env, record.userId, minted);
+  return { record: minted, creatorToken: token };
+}
+
 async function isCreatorTokenAuthed(request, creator) {
   const provided = request.headers.get('X-Creator-Token');
   if (!provided || !creator || !creator.creatorTokenHash) return false;
@@ -252,34 +291,18 @@ function creatorPublicView(creator) {
 // ─── Route handlers ───────────────────────────────────────────────────────────
 
 async function handleCheckout(request, env) {
-  const { email, creatorId, successUrl, cancelUrl } = await request.json();
-  if (!email) throw new Error('email is required');
-
-  const platformUrl = env.PLATFORM_URL || 'https://your-domain.com';
-
-  const session = await stripe(env, 'POST', '/checkout/sessions', {
-    payment_method_types: ['card'],
-    mode: 'subscription',
-    customer_email: email,
-    line_items: [{
-      price_data: {
-        currency: 'usd',
-        product_data: { name: PRODUCT_NAME },
-        recurring: { interval: 'month' },
-        unit_amount: SUBSCRIPTION_AMOUNT_CENTS,
-      },
-      quantity: 1,
-    }],
-    subscription_data: {
-      trial_period_days: TRIAL_DAYS,
-      metadata: { creator_id: creatorId || '' },
-    },
-    success_url: successUrl || `${platformUrl}/72-app-dashboard.html?signup=success&session={CHECKOUT_SESSION_ID}`,
-    cancel_url: cancelUrl || `${platformUrl}/`,
-    metadata: { creator_id: creatorId || '', source: '72-landing' },
+  // Fix 7: the old subscription Checkout took a card up front and
+  // auto-converted at trial end. It now delegates to the no-card
+  // /membership/start flow (cancel_at_period_end from day one) and returns
+  // the dashboard URL. Kept as a route so older landing pages keep working.
+  const body = await request.json().catch(() => ({}));
+  const started = await startMembership(env, {
+    email: body.email,
+    creatorId: body.creatorId || body.userId,
+    username: body.username || body.handle,
+    name: body.name,
   });
-
-  return { url: session.url, sessionId: session.id };
+  return { url: started.dashboardUrl, sessionId: null, userId: started.userId, membershipStatus: started.membershipStatus };
 }
 
 // Fix 5 (2026-12-16): the legacy POST /create-call-payment route and its
@@ -330,6 +353,9 @@ async function handleCallCheckout(request, env) {
   if (!handle) throw new Error('handle is required');
   const creator = await resolveCreatorByHandle(env, handle);
   if (!creator) throw new Error('Creator not found');
+  // Fix 7 paygate: a paused/released member's line refuses BEFORE any
+  // Checkout Session exists, so no caller card is ever authorized.
+  if (isMembershipPaused(creator)) throw httpError(403, PAUSED_CALLER_MESSAGE);
   if (creator.isOnline === false) throw new Error('This creator is not taking calls right now');
 
   // Delivery mode is the member's choice. 'frontdesk' = we ring the caller AND the member,
@@ -585,84 +611,716 @@ async function getPromo(env, id) {
 }
 
 // ─── Join-and-call: new-member acquisition signup (free month) ────────────────
-// A caller becoming a member to unlock the one-time 17.2%-covered call. Creates a
-// free-trial subscription (card on file, $0 now) and sends them back to the call
-// page as a member. Twilio free-number provisioning is a separate, later step.
+// A caller becoming a member to unlock the one-time 17.2%-covered call.
+// Fix 7: this legacy route no longer opens a card-up-front subscription
+// Checkout. It starts the same cancel-by-default trial as /membership/start
+// and sends the caller straight back to the call page (joined + s=membership),
+// where membership-confirm verifies the trial subscription. No card is taken.
 async function handleMembershipStart(request, env) {
   const { email, handle } = await request.json();
   if (!email) throw new Error('email is required');
-  const userId = 'member-' + randToken(12);
   const platformUrl = env.PLATFORM_URL || 'https://velvetrope2you.com';
   const backTo = handle ? `/call/${encodeURIComponent(handle)}` : '/';
-
-  // Pre-create the member record (pending until the subscription is confirmed).
-  // Issue the creator token now (hash only at rest); the plaintext rides back
-  // in this response alongside userId, the same channel that already carries
-  // the member's identifier to the signup client.
-  const { token: creatorToken, record: memberRecord } = await mintCreatorTokenRecord({
-    userId, email, role: 'member',
-    subscriptionStatus: 'pending',
-    acquisitionCallUsed: false,
-    createdAt: Date.now(), updatedAt: Date.now(),
-  });
-  await putCreator(env, userId, memberRecord);
-
-  const session = await stripe(env, 'POST', '/checkout/sessions', {
-    mode: 'subscription',
-    payment_method_types: ['card'],
-    customer_email: email,
-    line_items: [{
-      price_data: {
-        currency: 'usd',
-        product_data: { name: PRODUCT_NAME },
-        recurring: { interval: 'month' },
-        unit_amount: SUBSCRIPTION_AMOUNT_CENTS,
-      },
-      quantity: 1,
-    }],
-    subscription_data: { trial_period_days: TRIAL_DAYS, metadata: { creator_id: userId } },
-    success_url: `${platformUrl}${backTo}?joined=${userId}&s={CHECKOUT_SESSION_ID}`,
-    cancel_url: `${platformUrl}${backTo}`,
-    metadata: { creator_id: userId, source: 'join-and-call' },
-  });
-
-  return { url: session.url, userId, creatorToken };
+  const started = await startMembership(env, { email });
+  return {
+    url: `${platformUrl}${backTo}?joined=${started.userId}&s=membership`,
+    userId: started.userId,
+    ...(started.creatorToken ? { creatorToken: started.creatorToken } : {}),
+  };
 }
 
 // Confirm the membership synchronously on return (no webhook race), so the caller
 // can immediately take their discounted call.
+// Fix 7: two shapes — (a) s=membership (new no-card flow): verify the trial
+// subscription on the record; (b) a real Checkout session id (in-flight legacy
+// Buy Button / Checkout sessions): verify that session as before, write the
+// Fix 7 membership fields, and bring a still-trialing legacy subscription
+// under the cancel-by-default rule. Path (b) is deprecated once no in-flight
+// sessions remain.
 async function handleMembershipConfirm(request, env) {
   const { userId, sessionId } = await request.json();
   if (!userId || !sessionId) throw new Error('userId and sessionId are required');
   const member = await getCreator(env, userId);
   if (!member) throw new Error('member not found');
 
+  if (sessionId === 'membership') {
+    const subId = member.stripeSubscriptionId || member.subscriptionId;
+    if (!subId) throw new Error('membership not active yet');
+    const sub = await stripe(env, 'GET', `/subscriptions/${subId}`);
+    if (!['trialing', 'active'].includes(sub.status)) throw new Error('membership not active yet');
+    const synced = await syncMembershipFromSubscription(env, member, sub, { enforceCancelDefault: true });
+    const issued = await issueCreatorTokenIfMissing(env, synced);
+    return { ok: true, memberId: userId, ...(issued.creatorToken ? { creatorToken: issued.creatorToken } : {}) };
+  }
+
   const cs = await stripe(env, 'GET', `/checkout/sessions/${sessionId}`);
   let active = false;
+  let sub = null;
   if (cs.subscription) {
-    const sub = await stripe(env, 'GET', `/subscriptions/${cs.subscription}`);
+    sub = await stripe(env, 'GET', `/subscriptions/${cs.subscription}`);
     active = ['trialing', 'active'].includes(sub.status);
   }
   if (!active) throw new Error('membership not active yet');
 
-  let confirmed = {
+  const withIds = {
     ...member,
     stripeCustomerId: cs.customer || member.stripeCustomerId,
+    stripeSubscriptionId: cs.subscription,
     subscriptionId: cs.subscription,
-    subscriptionStatus: 'active_trial',
-    subscriptionStarted: Date.now(),
+    subscriptionStarted: member.subscriptionStarted || Date.now(),
+  };
+  const synced = await syncMembershipFromSubscription(env, withIds, sub, { enforceCancelDefault: true });
+  const issued = await issueCreatorTokenIfMissing(env, synced);
+  return { ok: true, memberId: userId, ...(issued.creatorToken ? { creatorToken: issued.creatorToken } : {}) };
+}
+
+
+// ─── Fix 7: "Keep it" membership lifecycle ────────────────────────────────────
+// State machine on the creator record (pack §5.1/§6):
+//   trial --Keep it + first invoice paid--> active
+//   trial --day 30, no Keep it--> paused --7d grace--> (held) --30d--> released
+//   paused/released --Keep it (new subscription)--> active
+//   active --cancel--> (access to period end) --> paused
+//   active --payment failure--> notice now, paused at period end
+// Extra fields beyond the §6 table: currentPeriodEnd,
+// membershipCancelAtPeriodEnd, memberCancelRequested, remindersSuppressed,
+// keepItRequestedAt, paymentFailedAt, pendingPauseAt, paymentFailureCancel,
+// releasedAt, numberReleasePending, lastNotice {template, at, text, channel}.
+
+// One error helper: Fix 7's httpError(status, message) call sites alias
+// Fix 2's HttpError class (same .status contract the top-level catch honors).
+const httpError = (status, message) => new HttpError(status, message);
+
+function isoOf(ts) { return new Date(ts).toISOString(); }
+function fmtDate(iso) {
+  if (!iso) return '';
+  return new Date(iso).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+}
+function dashboardUrlFor(env, userId) {
+  const platformUrl = env.PLATFORM_URL || 'https://velvetrope2you.com';
+  return `${platformUrl}/72-app-dashboard.html?userId=${encodeURIComponent(userId)}`;
+}
+function isMembershipPaused(creator) {
+  return creator && (creator.membershipStatus === 'paused' || creator.membershipStatus === 'released');
+}
+
+// Owner/token auth helpers (isOwnerAuthed, sha256Hex, timingSafeEqual,
+// isCreatorTokenAuthed, mintCreatorTokenRecord) are Fix 2's, defined above —
+// Fix 7's duplicate copies were collapsed into them at composition. Note
+// Fix 2's isOwnerAuthed compares the owner key constant-time (Fix 7's copy
+// used ===); fail-closed on unset secret is identical.
+
+// Auth for /membership/* (pack §5.2): owner key OR per-creator token,
+// verified through Fix 2's helpers (isOwnerAuthed / isCreatorTokenAuthed —
+// SHA-256 hex vs creatorTokenHash, constant-time). Token issuance is wired
+// into startMembership's new-record path and the verified confirm paths;
+// owner auto-mint on /creator/:id touch covers pre-existing members.
+async function authorizeMembership(request, env, creatorId) {
+  if (!creatorId) throw httpError(400, 'creatorId is required');
+  const creator = await getCreator(env, creatorId);
+  if (isOwnerAuthed(request, env)) {
+    if (!creator) throw httpError(404, 'Creator not found');
+    return creator;
+  }
+  const token = request.headers.get('X-Creator-Token');
+  if (!token) throw httpError(401, 'Unauthorized');
+  if (!creator) throw httpError(401, 'Unauthorized');
+  if (!creator.creatorTokenHash) {
+    throw httpError(401, 'Creator token not issued yet — owner mint required');
+  }
+  if (!(await isCreatorTokenAuthed(request, creator))) throw httpError(401, 'Unauthorized');
+  return creator;
+}
+
+function membershipIdFrom(body, url) {
+  return (body && (body.creatorId || body.userId)) || (url && (url.searchParams.get('creatorId') || url.searchParams.get('userId'))) || null;
+}
+
+async function findCreatorByEmail(env, email) {
+  if (!env.KV_72 || !email) return null;
+  const list = await env.KV_72.list({ prefix: 'creator:' });
+  for (const k of list.keys) {
+    const raw = await env.KV_72.get(k.name);
+    if (!raw) continue;
+    const c = JSON.parse(raw);
+    if (c.email && c.email.toLowerCase() === String(email).toLowerCase()) return c;
+  }
+  return null;
+}
+
+// Resolve the creator a Stripe object (subscription/invoice/session) belongs
+// to: metadata first, then stored customer/subscription ids.
+async function resolveCreatorForStripeObject(env, obj) {
+  if (!env.KV_72 || !obj) return null;
+  const metaId = obj.metadata?.creator_id;
+  if (metaId) {
+    const byMeta = await getCreator(env, metaId);
+    if (byMeta) return byMeta;
+  }
+  const customerId = typeof obj.customer === 'string' ? obj.customer : obj.customer?.id;
+  const subId = obj.object === 'subscription' ? obj.id : (typeof obj.subscription === 'string' ? obj.subscription : obj.subscription?.id);
+  const list = await env.KV_72.list({ prefix: 'creator:' });
+  for (const k of list.keys) {
+    const raw = await env.KV_72.get(k.name);
+    if (!raw) continue;
+    const c = JSON.parse(raw);
+    if (subId && (c.stripeSubscriptionId === subId || c.subscriptionId === subId)) return c;
+    if (customerId && c.stripeCustomerId === customerId) return c;
+  }
+  return null;
+}
+
+// Create the trial subscription: 30 days, cancel_at_period_end from day one,
+// no payment method required. trial_settings cancels if a card is somehow
+// still missing at trial end (belt under the cancel-by-default rule).
+async function createTrialSubscription(env, creator) {
+  const sub = await stripe(env, 'POST', '/subscriptions', {
+    customer: creator.stripeCustomerId,
+    items: [{
+      price_data: {
+        currency: 'usd',
+        product_data: { name: PRODUCT_NAME },
+        recurring: { interval: 'month' },
+        unit_amount: SUBSCRIPTION_AMOUNT_CENTS,
+      },
+    }],
+    trial_period_days: TRIAL_DAYS,
+    cancel_at_period_end: true,
+    payment_behavior: 'default_incomplete',
+    trial_settings: { end_behavior: { missing_payment_method: 'cancel' } },
+    metadata: { creator_id: creator.userId },
+  });
+  return sub;
+}
+
+// New paid subscription for grace reactivation: $7.20 charges immediately on
+// the confirmed default payment method. Same record/number/link/rate.
+async function createPaidSubscription(env, creator) {
+  const sub = await stripe(env, 'POST', '/subscriptions', {
+    customer: creator.stripeCustomerId,
+    items: [{
+      price_data: {
+        currency: 'usd',
+        product_data: { name: PRODUCT_NAME },
+        recurring: { interval: 'month' },
+        unit_amount: SUBSCRIPTION_AMOUNT_CENTS,
+      },
+    }],
+    payment_behavior: 'default_incomplete',
+    metadata: { creator_id: creator.userId },
+  });
+  return sub;
+}
+
+// Fold a Stripe subscription object into the creator record's Fix 7 fields.
+// Legacy mirrors (subscriptionStatus/subscriptionId) are kept in step so the
+// join-rate check and number provisioning keep working unchanged.
+async function syncMembershipFromSubscription(env, creator, sub, opts = {}) {
+  const updated = { ...creator, updatedAt: Date.now() };
+  updated.stripeSubscriptionId = sub.id;
+  updated.subscriptionId = sub.id;
+  if (typeof sub.customer === 'string') updated.stripeCustomerId = sub.customer;
+  updated.membershipCancelAtPeriodEnd = sub.cancel_at_period_end === true;
+  if (sub.trial_end) updated.trialEndsAt = isoOf(sub.trial_end * 1000);
+  if (sub.current_period_end) updated.currentPeriodEnd = isoOf(sub.current_period_end * 1000);
+
+  if (sub.status === 'trialing') {
+    updated.membershipStatus = 'trial';
+    updated.subscriptionStatus = 'active_trial';
+    if (opts.enforceCancelDefault && !updated.keepItAt && sub.cancel_at_period_end !== true) {
+      await stripe(env, 'POST', `/subscriptions/${sub.id}`, { cancel_at_period_end: true });
+      updated.membershipCancelAtPeriodEnd = true;
+    }
+  } else if (sub.status === 'active') {
+    // Stay 'trial' until the first invoice pays only while still in trial;
+    // an active subscription here means money is flowing.
+    updated.membershipStatus = updated.membershipStatus === 'trial' && sub.trial_end && sub.trial_end * 1000 > Date.now()
+      ? 'trial' : 'active';
+    updated.subscriptionStatus = updated.membershipStatus === 'trial' ? 'active_trial' : 'active';
+  } else if (sub.status === 'past_due' || sub.status === 'unpaid') {
+    if (!updated.paymentFailedAt) updated.paymentFailedAt = isoOf(Date.now());
+    if (!updated.pendingPauseAt && updated.currentPeriodEnd) updated.pendingPauseAt = updated.currentPeriodEnd;
+  } else if (sub.status === 'canceled') {
+    updated.subscriptionStatus = 'cancelled';
+    if (updated.membershipStatus !== 'released') {
+      updated.membershipStatus = 'paused';
+      updated.pausedAt = updated.pausedAt || isoOf(Date.now());
+      updated.graceEndsAt = updated.graceEndsAt || isoOf(Date.now() + GRACE_DAYS * DAY_MS);
+    }
+  }
+  await putCreator(env, creator.userId, updated);
+  return updated;
+}
+
+// Legacy backfill (pack §6): a pre-Fix-7 creator has Buy Button subscription
+// fields but no membershipStatus. Derive from Stripe on first status read
+// (no bulk rewrite). Falls back to local fields if Stripe is unreachable.
+async function deriveMembershipIfLegacy(env, creator) {
+  if (!creator || creator.membershipStatus) return creator;
+  const subId = creator.stripeSubscriptionId || creator.subscriptionId;
+  if (subId) {
+    try {
+      const sub = await stripe(env, 'GET', `/subscriptions/${subId}`);
+      return await syncMembershipFromSubscription(env, creator, sub, { enforceCancelDefault: true });
+    } catch (_) { /* fall through to local derivation */ }
+  }
+  const updated = { ...creator, updatedAt: Date.now() };
+  if (['active_trial', 'trialing'].includes(creator.subscriptionStatus)) {
+    updated.membershipStatus = 'trial';
+    updated.trialEndsAt = creator.trialEndsAt || isoOf((creator.subscriptionStarted || creator.createdAt || Date.now()) + TRIAL_DAYS * DAY_MS);
+    updated.membershipCancelAtPeriodEnd = true;
+  } else if (creator.subscriptionStatus === 'active') {
+    updated.membershipStatus = 'active';
+  } else if (creator.subscriptionStatus === 'cancelled') {
+    updated.membershipStatus = 'paused';
+    updated.pausedAt = isoOf(Date.now());
+    updated.graceEndsAt = isoOf(Date.now() + GRACE_DAYS * DAY_MS);
+  } else {
+    return creator; // no membership signals at all — leave untouched
+  }
+  if (subId) updated.stripeSubscriptionId = subId;
+  await putCreator(env, creator.userId, updated);
+  return updated;
+}
+
+// The paused transition, shared by subscription.deleted and the cron belt.
+async function pauseMembership(env, creator, { template = 'paused' } = {}) {
+  const now = Date.now();
+  const updated = {
+    ...creator,
+    membershipStatus: 'paused',
+    subscriptionStatus: 'cancelled',
+    pausedAt: isoOf(now),
+    graceEndsAt: isoOf(now + GRACE_DAYS * DAY_MS),
+    isOnline: false,
+    paymentFailedAt: null,
+    pendingPauseAt: null,
+    paymentFailureCancel: false,
+    updatedAt: now,
+  };
+  await sendMemberNotice(env, updated, template, { graceDate: fmtDate(updated.graceEndsAt) });
+  return updated;
+}
+
+// ── Member notices (pack §5.4/§5.5) ──────────────────────────────────────────
+// One seam: sendMemberNotice(creator, template, vars). SMS goes out via the
+// existing Twilio REST wiring when the member has a phone number and Twilio
+// creds are configured; otherwise the notice is log-only. Email is Rob's open
+// provider decision — add it inside this function when chosen; call sites do
+// not change. Every notice is recorded as creator.lastNotice for audit.
+const NOTICE_TEMPLATES = {
+  // Pack §5.5 verbatim templates ([date]/[link] filled):
+  'trial-25': (v) => `Your free 72 month ends ${v.date}. Tap Keep it to stay live at $7.20/mo — or do nothing and it stops, $0 charged. ${v.link}`,
+  'trial-27': (v) => `Your free 72 month ends ${v.date}. Tap Keep it to stay live at $7.20/mo — or do nothing and it stops, $0 charged. ${v.link}`,
+  'trial-29': (v) => `Tomorrow your 72 trial ends. Keep it ($7.20/mo) or let it stop — either way, no surprise charge. ${v.link}`,
+  'trial-ended': (v) => `Your 72 trial ended and $0 was charged. Your number and link are held until ${v.graceDate}. Tap Keep it to go live again. ${v.link}`,
+  'grace-3': (v) => `Your 72 number is held until ${v.date}. Keep it to stay live — $7.20/mo, cancel anytime. ${v.link}`,
+  'keepit-confirmed': (v) => `You're in. $7.20/mo starts ${v.date}. We'll remind you 3 days before every charge, and cancel is one tap.`,
+  'renewal': (v) => `Your $7.20 72 membership renews ${v.date}. Cancel anytime before then in your dashboard — no charge if you do.`,
+  'earnings': (v) => `You just earned $${v.amount} on 72. Tap Keep it to stay live after ${v.date} — $7.20/mo, cancel anytime.`,
+  // Composed (pack requires the notice; no verbatim string given):
+  'paused': (v) => `Your 72 membership has paused and no further charges will be made. Your number and link are held until ${v.graceDate}. Tap Keep it to go live again. ${v.link}`,
+  'payment-failed': (v) => `Your $7.20 72 membership payment didn't go through. Update your card in your dashboard before ${v.date} to stay live — if it stays unpaid, your line pauses at period end. ${v.link}`,
+};
+
+async function sendMemberNotice(env, creator, template, vars = {}, extraFields = {}) {
+  const build = NOTICE_TEMPLATES[template];
+  if (!build) throw new Error(`unknown notice template: ${template}`);
+  const link = dashboardUrlFor(env, creator.userId);
+  const text = build({
+    date: fmtDate(creator.trialEndsAt || creator.currentPeriodEnd),
+    graceDate: fmtDate(creator.graceEndsAt),
+    link,
+    ...vars,
+  });
+  let channel = 'log';
+  const to = creator.phoneNumber || creator.forwardNumber;
+  const from = creator.twilioNumber || env.PLATFORM_CALL_NUMBER;
+  if (to && from && env.TWILIO_ACCOUNT_SID && env.TWILIO_AUTH_TOKEN) {
+    try {
+      await twilio(env, 'POST', '/Messages.json', { To: to, From: from, Body: text });
+      channel = 'sms';
+    } catch (err) {
+      console.error(`sendMemberNotice SMS failed (${template}):`, err.message);
+    }
+  }
+  console.log(`Member notice [${template}] via ${channel} to ${creator.userId}: ${text}`);
+  const updated = {
+    ...creator,
+    ...extraFields,
+    lastNotice: { template, at: isoOf(Date.now()), text, channel },
     updatedAt: Date.now(),
   };
-  // The verified Stripe session is proof this is the member, so this is a
-  // safe place to hand the dashboard its token if the record has none yet
-  // (e.g. records created before tokens existed). Never rotate here: an
-  // existing token stays valid and is not re-shown.
-  let creatorToken;
-  if (!confirmed.creatorTokenHash) {
-    ({ token: creatorToken, record: confirmed } = await mintCreatorTokenRecord(confirmed));
+  await putCreator(env, creator.userId, updated);
+  return updated;
+}
+
+// First-capture earnings prompt (pack §5.4): once, only while trialing.
+async function maybeSendEarningsPrompt(env, session) {
+  if (!env.KV_72 || !session || !session.creatorId) return;
+  const creator = await getCreator(env, session.creatorId);
+  if (!creator) return;
+  if (creator.membershipStatus !== 'trial' || creator.firstEarningPromptSent) return;
+  const earnedCents = Math.max(0, (session.amountCents || 0) - (session.feeCents || 0));
+  await sendMemberNotice(env, creator, 'earnings',
+    { amount: (earnedCents / 100).toFixed(2), date: fmtDate(creator.trialEndsAt) },
+    { firstEarningPromptSent: true });
+}
+
+// ── Membership routes ─────────────────────────────────────────────────────────
+
+function membershipStatusPayload(env, creator) {
+  const status = creator.membershipStatus || null;
+  let nextCharge = null;
+  if (status === 'trial' && creator.keepItAt && creator.membershipCancelAtPeriodEnd === false && creator.trialEndsAt) {
+    nextCharge = { date: creator.trialEndsAt, amountCents: SUBSCRIPTION_AMOUNT_CENTS, amount: '7.20' };
+  } else if (status === 'active' && !creator.membershipCancelAtPeriodEnd && creator.currentPeriodEnd) {
+    nextCharge = { date: creator.currentPeriodEnd, amountCents: SUBSCRIPTION_AMOUNT_CENTS, amount: '7.20' };
   }
-  await putCreator(env, userId, confirmed);
-  return { ok: true, memberId: userId, ...(creatorToken ? { creatorToken } : {}) };
+  const trialDaysLeft = status === 'trial' && creator.trialEndsAt
+    ? Math.max(0, Math.ceil((Date.parse(creator.trialEndsAt) - Date.now()) / DAY_MS)) : null;
+  const earningsCents = typeof creator.totalEarningsCents === 'number' ? creator.totalEarningsCents : null;
+  return {
+    ok: true,
+    userId: creator.userId,
+    membershipStatus: status,
+    trialEndsAt: creator.trialEndsAt || null,
+    trialDaysLeft,
+    graceEndsAt: creator.graceEndsAt || null,
+    pausedAt: creator.pausedAt || null,
+    keepItAt: creator.keepItAt || null,
+    lastPaidAt: creator.lastPaidAt || null,
+    cancelAtPeriodEnd: creator.membershipCancelAtPeriodEnd === true,
+    currentPeriodEnd: creator.currentPeriodEnd || null,
+    nextCharge,
+    // Lifetime earnings are derivable from totalEarningsCents (maintained by
+    // payment_intent.succeeded); omitted as null when the record predates it.
+    lifetimeEarningsCents: earningsCents,
+    lifetimeEarnings: earningsCents === null ? null : (earningsCents / 100).toFixed(2),
+    twilioNumber: creator.twilioNumber || null,
+    dashboardUrl: dashboardUrlFor(env, creator.userId),
+  };
+}
+
+// Core signup, shared by /membership/start, legacy /membership-start and
+// /create-checkout-session. Idempotent per creator: an existing live
+// subscription returns its status instead of creating a second one.
+async function startMembership(env, { email, creatorId, username, name, rate, phoneNumber } = {}) {
+  if (!email && !creatorId) throw httpError(400, 'email is required');
+  let creator = creatorId ? await getCreator(env, creatorId) : null;
+  if (!creator && email) creator = await findCreatorByEmail(env, email);
+
+  let mintedToken;
+  if (creator) {
+    creator = await deriveMembershipIfLegacy(env, creator);
+    const subId = creator.stripeSubscriptionId || creator.subscriptionId;
+    if (subId && ['trial', 'active', 'paused'].includes(creator.membershipStatus)) {
+      // Already a member (or paused awaiting Keep it) — no duplicate.
+      return { ...membershipStatusPayload(env, creator), existing: true };
+    }
+  } else {
+    const slug = String(username || '').replace(/^@/, '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+    let userId = slug && !(await getCreator(env, slug)) ? slug : 'member-' + randToken(12);
+    const parsedRate = rate !== undefined && rate !== null ? parseInt(String(rate).replace(/[^0-9]/g, ''), 10) : NaN;
+    creator = {
+      userId,
+      username: slug || userId,
+      displayName: name || undefined,
+      email,
+      phoneNumber: phoneNumber || undefined,
+      pricePerCall: Number.isFinite(parsedRate) && parsedRate >= 5 ? parsedRate : undefined,
+      role: 'member',
+      subscriptionStatus: 'pending',
+      acquisitionCallUsed: false,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    // Fix 2 issuance hooked into the new-record path: mint now (hash only at
+    // rest), plaintext rides back in this response — the same channel that
+    // carries userId to the signup client. The existing-record path above
+    // deliberately does NOT issue: it is an unauthenticated email lookup, so
+    // returning a token there would hand it to anyone who knows the email.
+    // Existing tokenless members get theirs at verified confirm or owner
+    // auto-mint on /creator/:id touch.
+    const minted = await mintCreatorTokenRecord(creator);
+    creator = minted.record;
+    mintedToken = minted.token;
+    await putCreator(env, userId, creator);
+  }
+
+  if (!creator.stripeCustomerId) {
+    const customer = await stripe(env, 'POST', '/customers', {
+      email: creator.email || email,
+      name: creator.displayName || name || undefined,
+      metadata: { creator_id: creator.userId },
+    });
+    creator = { ...creator, stripeCustomerId: customer.id };
+    await putCreator(env, creator.userId, creator);
+  }
+
+  const sub = await createTrialSubscription(env, creator);
+  const trialEndsAt = sub.trial_end ? isoOf(sub.trial_end * 1000) : isoOf(Date.now() + TRIAL_DAYS * DAY_MS);
+  const updated = {
+    ...creator,
+    membershipStatus: 'trial',
+    stripeSubscriptionId: sub.id,
+    subscriptionId: sub.id,
+    subscriptionStatus: 'active_trial',
+    subscriptionStarted: creator.subscriptionStarted || Date.now(),
+    trialEndsAt,
+    currentPeriodEnd: sub.current_period_end ? isoOf(sub.current_period_end * 1000) : trialEndsAt,
+    membershipCancelAtPeriodEnd: true,
+    memberCancelRequested: false,
+    remindersSuppressed: false,
+    keepItAt: null,
+    pausedAt: null,
+    graceEndsAt: null,
+    updatedAt: Date.now(),
+  };
+  await putCreator(env, creator.userId, updated);
+  return { ...membershipStatusPayload(env, updated), existing: false, ...(mintedToken ? { creatorToken: mintedToken } : {}) };
+}
+
+async function handleMembershipStartV2(request, env) {
+  const body = await request.json().catch(() => ({}));
+  return startMembership(env, {
+    email: body.email,
+    creatorId: body.creatorId || body.userId,
+    username: body.username || body.handle,
+    name: body.name,
+    rate: body.rate ?? body.pricePerCall,
+    phoneNumber: body.phoneNumber,
+  });
+}
+
+async function createKeepItSetupSession(env, creator) {
+  const platformUrl = env.PLATFORM_URL || 'https://velvetrope2you.com';
+  const session = await stripe(env, 'POST', '/checkout/sessions', {
+    mode: 'setup',
+    payment_method_types: ['card'],
+    customer: creator.stripeCustomerId,
+    success_url: `${platformUrl}/72-app-dashboard.html?userId=${encodeURIComponent(creator.userId)}&keepit=done`,
+    cancel_url: dashboardUrlFor(env, creator.userId),
+    metadata: { creator_id: creator.userId, kind: 'keepit-setup' },
+  });
+  await putCreator(env, creator.userId, {
+    ...creator, keepItRequestedAt: isoOf(Date.now()), updatedAt: Date.now(),
+  });
+  return session;
+}
+
+async function handleMembershipKeepIt(request, env) {
+  const body = await request.json().catch(() => ({}));
+  let creator = await authorizeMembership(request, env, membershipIdFrom(body));
+  creator = await deriveMembershipIfLegacy(env, creator);
+  const status = creator.membershipStatus;
+
+  if (status === 'trial') {
+    if (creator.keepItAt && creator.membershipCancelAtPeriodEnd === false) {
+      return { ...membershipStatusPayload(env, creator), alreadyKept: true };
+    }
+    const session = await createKeepItSetupSession(env, creator);
+    return { ok: true, url: session.url, sessionId: session.id, membershipStatus: status };
+  }
+
+  if (status === 'active') {
+    if (!creator.membershipCancelAtPeriodEnd) {
+      return { ...membershipStatusPayload(env, creator), alreadyKept: true };
+    }
+    // Undo a pending cancel: an active member already has a card on file.
+    const subId = creator.stripeSubscriptionId || creator.subscriptionId;
+    await stripe(env, 'POST', `/subscriptions/${subId}`, { cancel_at_period_end: false });
+    const updated = {
+      ...creator,
+      membershipCancelAtPeriodEnd: false,
+      memberCancelRequested: false,
+      remindersSuppressed: false,
+      keepItAt: creator.keepItAt || isoOf(Date.now()),
+      updatedAt: Date.now(),
+    };
+    await sendMemberNotice(env, updated, 'keepit-confirmed', { date: fmtDate(updated.currentPeriodEnd) });
+    return { ...membershipStatusPayload(env, updated), alreadyKept: false, resumed: true };
+  }
+
+  if (status === 'paused' || status === 'released') {
+    // Setup confirmation first; the new subscription is created only when
+    // checkout.session.completed (kind=keepit-setup) lands. No charge before
+    // the member completes that screen.
+    const session = await createKeepItSetupSession(env, creator);
+    return { ok: true, url: session.url, sessionId: session.id, membershipStatus: status, reactivation: true };
+  }
+
+  throw httpError(400, 'No membership to keep — start one first');
+}
+
+// checkout.session.completed with kind=keepit-setup: attach the confirmed
+// card as the customer's default, then either un-cancel the trial or create
+// the reactivation subscription.
+async function onKeepItSetupComplete(session, creator, env) {
+  const customerId = session.customer || creator.stripeCustomerId;
+  let paymentMethodId = null;
+  if (session.setup_intent) {
+    const si = await stripe(env, 'GET', `/setup_intents/${session.setup_intent}`);
+    paymentMethodId = typeof si.payment_method === 'string' ? si.payment_method : si.payment_method?.id;
+  }
+  if (paymentMethodId && customerId) {
+    await stripe(env, 'POST', `/customers/${customerId}`, {
+      invoice_settings: { default_payment_method: paymentMethodId },
+    });
+  }
+  const nowIso = isoOf(Date.now());
+  const base = {
+    ...creator,
+    stripeCustomerId: customerId || creator.stripeCustomerId,
+    keepItAt: nowIso,
+    memberCancelRequested: false,
+    remindersSuppressed: false,
+    updatedAt: Date.now(),
+  };
+
+  if (creator.membershipStatus === 'trial') {
+    const subId = creator.stripeSubscriptionId || creator.subscriptionId;
+    await stripe(env, 'POST', `/subscriptions/${subId}`, { cancel_at_period_end: false });
+    const updated = { ...base, membershipCancelAtPeriodEnd: false };
+    await sendMemberNotice(env, updated, 'keepit-confirmed', { date: fmtDate(updated.trialEndsAt) });
+    return;
+  }
+
+  // Paused/released: a cancelled Stripe subscription cannot be revived, so
+  // create a new one. $7.20 charges immediately; invoice.paid confirms.
+  const sub = await createPaidSubscription(env, base);
+  const updated = {
+    ...base,
+    stripeSubscriptionId: sub.id,
+    subscriptionId: sub.id,
+    membershipStatus: sub.status === 'active' || sub.status === 'trialing' ? 'active' : creator.membershipStatus,
+    subscriptionStatus: sub.status === 'active' ? 'active' : creator.subscriptionStatus,
+    currentPeriodEnd: sub.current_period_end ? isoOf(sub.current_period_end * 1000) : null,
+    membershipCancelAtPeriodEnd: false,
+    pausedAt: null,
+    graceEndsAt: null,
+    lastReminderKey: null,
+    isOnline: true,
+  };
+  await sendMemberNotice(env, updated, 'keepit-confirmed', { date: fmtDate(nowIso) });
+}
+
+async function handleMembershipCancel(request, env) {
+  const body = await request.json().catch(() => ({}));
+  let creator = await authorizeMembership(request, env, membershipIdFrom(body));
+  creator = await deriveMembershipIfLegacy(env, creator);
+  const status = creator.membershipStatus;
+
+  if (status === 'paused' || status === 'released') {
+    return {
+      ...membershipStatusPayload(env, creator),
+      alreadyPaused: true,
+      message: 'Your membership is already paused. $0 will be charged.',
+    };
+  }
+  if (!status) throw httpError(400, 'No membership to cancel');
+
+  const subId = creator.stripeSubscriptionId || creator.subscriptionId;
+  if (subId) {
+    await stripe(env, 'POST', `/subscriptions/${subId}`, { cancel_at_period_end: true });
+  }
+  const updated = {
+    ...creator,
+    membershipCancelAtPeriodEnd: true,
+    memberCancelRequested: true,
+    remindersSuppressed: true,
+    updatedAt: Date.now(),
+  };
+  await putCreator(env, creator.userId, updated);
+  const message = status === 'trial'
+    ? `You're set to stop on ${fmtDate(updated.trialEndsAt)}. $0 will be charged.`
+    : `You're set to stop on ${fmtDate(updated.currentPeriodEnd)}. No further charges after that.`;
+  return { ...membershipStatusPayload(env, updated), message };
+}
+
+async function handleMembershipStatus(request, env, url) {
+  let creator = await authorizeMembership(request, env, membershipIdFrom(null, url));
+  creator = await deriveMembershipIfLegacy(env, creator);
+  return membershipStatusPayload(env, creator);
+}
+
+// ── Daily cron (pack §5.4) ────────────────────────────────────────────────────
+// Day-25 / day-29 trial notices, grace-3-days, renewal-3-days, the
+// payment-failure pause belt, and paused->released after 30 days.
+// Dedupe: lastReminderKey. Released marks the record; the Twilio number
+// itself is freed only with Rob's per-number go (pack §9), so the record
+// carries numberReleasePending instead of auto-releasing the number.
+async function runMembershipCron(env, now = Date.now()) {
+  const summary = { checked: 0, sent: [], paused: [], released: [] };
+  if (!env.KV_72) return summary;
+  const list = await env.KV_72.list({ prefix: 'creator:' });
+  for (const k of list.keys) {
+    const raw = await env.KV_72.get(k.name);
+    if (!raw) continue;
+    let c = JSON.parse(raw);
+    if (!c.membershipStatus) continue; // legacy records backfill on status read
+    summary.checked++;
+    const daysUntil = (iso) => iso ? Math.ceil((Date.parse(iso) - now) / DAY_MS) : null;
+
+    // Payment-failure belt: pause at period end even if a webhook was missed.
+    if (c.paymentFailedAt && c.pendingPauseAt && now >= Date.parse(c.pendingPauseAt)
+        && c.membershipStatus !== 'paused' && c.membershipStatus !== 'released') {
+      const subId = c.stripeSubscriptionId || c.subscriptionId;
+      if (subId) {
+        try { await stripe(env, 'DELETE', `/subscriptions/${subId}`); } catch (_) {}
+      }
+      c = await pauseMembership(env, c, { template: 'paused' });
+      summary.paused.push(c.userId);
+      continue;
+    }
+
+    if (c.membershipStatus === 'trial' && c.trialEndsAt && now < Date.parse(c.trialEndsAt)) {
+      const d = daysUntil(c.trialEndsAt);
+      if (c.keepItAt && c.membershipCancelAtPeriodEnd === false) {
+        const key = `renewal-${c.trialEndsAt}`;
+        if (d <= 3 && c.lastReminderKey !== key) {
+          c = await sendMemberNotice(env, c, 'renewal', { date: fmtDate(c.trialEndsAt) }, { lastReminderKey: key });
+          summary.sent.push(`${c.userId}:${key}`);
+        }
+      } else if (!c.remindersSuppressed) {
+        if (d <= 1 && c.lastReminderKey !== 'trial-29') {
+          c = await sendMemberNotice(env, c, 'trial-29', {}, { lastReminderKey: 'trial-29' });
+          summary.sent.push(`${c.userId}:trial-29`);
+        } else if (d <= 5 && c.lastReminderKey !== 'trial-25' && c.lastReminderKey !== 'trial-27' && c.lastReminderKey !== 'trial-29') {
+          c = await sendMemberNotice(env, c, 'trial-25', {}, { lastReminderKey: 'trial-25' });
+          summary.sent.push(`${c.userId}:trial-25`);
+        }
+      }
+    } else if (c.membershipStatus === 'active' && c.currentPeriodEnd && !c.membershipCancelAtPeriodEnd) {
+      const d = daysUntil(c.currentPeriodEnd);
+      const key = `renewal-${c.currentPeriodEnd}`;
+      if (d !== null && d <= 3 && d >= 0 && c.lastReminderKey !== key) {
+        c = await sendMemberNotice(env, c, 'renewal', { date: fmtDate(c.currentPeriodEnd) }, { lastReminderKey: key });
+        summary.sent.push(`${c.userId}:${key}`);
+      }
+    } else if (c.membershipStatus === 'paused') {
+      const pausedAtMs = c.pausedAt ? Date.parse(c.pausedAt) : null;
+      if (pausedAtMs && now >= pausedAtMs + RELEASE_AFTER_DAYS * DAY_MS) {
+        c = {
+          ...c,
+          membershipStatus: 'released',
+          releasedAt: isoOf(now),
+          numberReleasePending: !!c.twilioNumber,
+          updatedAt: now,
+        };
+        await putCreator(env, c.userId, c);
+        summary.released.push(c.userId);
+      } else if (c.graceEndsAt && now < Date.parse(c.graceEndsAt)) {
+        const d = daysUntil(c.graceEndsAt);
+        const key = `grace-3-${c.graceEndsAt}`;
+        if (d <= 3 && c.lastReminderKey !== key) {
+          c = await sendMemberNotice(env, c, 'grace-3', { date: fmtDate(c.graceEndsAt) }, { lastReminderKey: key });
+          summary.sent.push(`${c.userId}:${key}`);
+        }
+      }
+    }
+  }
+  return summary;
 }
 
 // ─── Twilio number — a member's free number, provisioned ON REQUEST ───────────
@@ -914,6 +1572,15 @@ async function handleWebhook(request, env) {
     case 'customer.subscription.deleted':
       await onSubscriptionDeleted(event.data.object, env);
       break;
+    case 'customer.subscription.updated':
+      await onSubscriptionUpdated(event.data.object, env);
+      break;
+    case 'invoice.paid':
+      await onInvoicePaid(event.data.object, env);
+      break;
+    case 'invoice.payment_failed':
+      await onInvoicePaymentFailed(event.data.object, env);
+      break;
     case 'account.updated':
       await onConnectAccountUpdated(event.data.object, env);
       break;
@@ -1014,37 +1681,118 @@ async function onCheckoutComplete(session, env) {
     return;
   }
 
-  // Otherwise this is a membership signup.
-  await putCreator(env, creatorId, {
+  // Fix 7: the member completed the Keep it card-confirmation screen.
+  if (session.metadata?.kind === 'keepit-setup') {
+    await onKeepItSetupComplete(session, creator, env);
+    return;
+  }
+
+  // Otherwise this is a (legacy) membership signup. Write the Fix 7 fields
+  // and bring a trialing subscription under cancel-by-default.
+  const withIds = {
     ...creator,
-    stripeCustomerId: session.customer,
-    subscriptionId: session.subscription,
-    subscriptionStatus: 'active_trial',
-    subscriptionStarted: Date.now(),
-    updatedAt: Date.now(),
-  });
+    stripeCustomerId: session.customer || creator.stripeCustomerId,
+    stripeSubscriptionId: session.subscription || creator.stripeSubscriptionId,
+    subscriptionId: session.subscription || creator.subscriptionId,
+    subscriptionStarted: creator.subscriptionStarted || Date.now(),
+  };
+  if (session.subscription) {
+    const sub = await stripe(env, 'GET', `/subscriptions/${session.subscription}`);
+    await syncMembershipFromSubscription(env, withIds, sub, { enforceCancelDefault: true });
+  } else {
+    await putCreator(env, creatorId, { ...withIds, subscriptionStatus: 'active_trial', updatedAt: Date.now() });
+  }
 }
 
 async function onTrialEnding(subscription, env) {
   if (!env.KV_72) return;
-  const creatorId = subscription.metadata?.creator_id;
-  if (!creatorId) return;
-  const creator = await getCreator(env, creatorId);
-  if (creator) {
-    await putCreator(env, creatorId, { ...creator, trialEndingSoon: true, updatedAt: Date.now() });
+  const creator = await resolveCreatorForStripeObject(env, subscription);
+  if (!creator) return;
+  const updated = { ...creator, trialEndingSoon: true, updatedAt: Date.now() };
+  // Stripe fires trial_will_end 3 days before trial end (day 27). Members who
+  // already tapped Keep it or Let it cancel get no Keep it reminder.
+  if (creator.membershipStatus === 'trial' && !creator.keepItAt && !creator.remindersSuppressed
+      && creator.lastReminderKey !== 'trial-27' && creator.lastReminderKey !== 'trial-29') {
+    await sendMemberNotice(env, updated, 'trial-27', {}, { lastReminderKey: 'trial-27' });
+    return;
   }
+  await putCreator(env, creator.userId, updated);
+}
+
+async function onSubscriptionUpdated(subscription, env) {
+  if (!env.KV_72) return;
+  const creator = await resolveCreatorForStripeObject(env, subscription);
+  if (!creator) return;
+  // Ignore updates for a superseded subscription (e.g. the old one after a
+  // grace reactivation created a new subscription).
+  const current = creator.stripeSubscriptionId || creator.subscriptionId;
+  if (current && subscription.id && current !== subscription.id) return;
+  await syncMembershipFromSubscription(env, creator, subscription, {});
 }
 
 async function onSubscriptionDeleted(subscription, env) {
   if (!env.KV_72) return;
-  const creatorId = subscription.metadata?.creator_id;
-  if (!creatorId) return;
-  const creator = await getCreator(env, creatorId);
-  if (creator) {
-    await putCreator(env, creatorId, {
-      ...creator, subscriptionStatus: 'cancelled', isOnline: false, updatedAt: Date.now(),
-    });
+  const creator = await resolveCreatorForStripeObject(env, subscription);
+  if (!creator) return;
+  const current = creator.stripeSubscriptionId || creator.subscriptionId;
+  if (current && subscription.id && current !== subscription.id) return; // stale sub
+  if (creator.membershipStatus === 'paused' || creator.membershipStatus === 'released') return;
+  await pauseMembership(env, creator, {
+    template: creator.membershipStatus === 'trial' ? 'trial-ended' : 'paused',
+  });
+}
+
+async function onInvoicePaid(invoice, env) {
+  if (!env.KV_72 || !invoice.subscription) return;
+  const creator = await resolveCreatorForStripeObject(env, invoice);
+  if (!creator) return;
+  const current = creator.stripeSubscriptionId || creator.subscriptionId;
+  if (current && invoice.subscription !== current) return;
+  const updated = {
+    ...creator,
+    membershipStatus: 'active',
+    subscriptionStatus: 'active',
+    lastPaidAt: new Date().toISOString(),
+    currentPeriodEnd: invoice.period_end ? new Date(invoice.period_end * 1000).toISOString() : creator.currentPeriodEnd || null,
+    pausedAt: null,
+    graceEndsAt: null,
+    paymentFailedAt: null,
+    pendingPauseAt: null,
+    isOnline: creator.isOnline === false && creator.membershipStatus === 'paused' ? true : creator.isOnline,
+    updatedAt: Date.now(),
+  };
+  // A payment-failure cancel is undone by payment; a member's own cancel is not.
+  if (creator.paymentFailureCancel && !creator.memberCancelRequested) {
+    await stripe(env, 'POST', `/subscriptions/${invoice.subscription}`, { cancel_at_period_end: false });
+    updated.membershipCancelAtPeriodEnd = false;
   }
+  updated.paymentFailureCancel = false;
+  await putCreator(env, creator.userId, updated);
+}
+
+async function onInvoicePaymentFailed(invoice, env) {
+  if (!env.KV_72 || !invoice.subscription) return;
+  const creator = await resolveCreatorForStripeObject(env, invoice);
+  if (!creator) return;
+  const current = creator.stripeSubscriptionId || creator.subscriptionId;
+  if (current && invoice.subscription !== current) return;
+  // Deterministic pause-at-period-end: cancel_at_period_end=true now means
+  // Stripe deletes the subscription at period end (-> paused) unless the
+  // invoice pays first, in which case onInvoicePaid clears it. The daily
+  // cron is the belt: it applies the pause if pendingPauseAt passes unpaid.
+  const pendingPauseAt = invoice.period_end
+    ? new Date(invoice.period_end * 1000).toISOString()
+    : (creator.currentPeriodEnd || new Date().toISOString());
+  await stripe(env, 'POST', `/subscriptions/${invoice.subscription}`, { cancel_at_period_end: true });
+  const updated = {
+    ...creator,
+    paymentFailedAt: new Date().toISOString(),
+    pendingPauseAt,
+    paymentFailureCancel: true,
+    membershipCancelAtPeriodEnd: true,
+    updatedAt: Date.now(),
+  };
+  await sendMemberNotice(env, updated, 'payment-failed', { date: fmtDate(pendingPauseAt) });
 }
 
 async function onConnectAccountUpdated(account, env) {
@@ -1139,6 +1887,7 @@ async function handleRoomConnected(request, env, room) {
   s.completedAt = Date.now();
   await putSession(env, room, s);
   await clearCreatorActiveRoom(env, s.creatorId, room); // stop the dashboard ringing
+  await maybeSendEarningsPrompt(env, s); // Fix 7: first-capture Keep it prompt
 
   // Burn the one-time new-member acquisition deal only on a completed join call.
   if (s.mode === 'join' && s.memberId) {
@@ -1192,6 +1941,11 @@ async function handleVoice(request, env) {
 
   // Pay-gate: ask for the 6-digit access code the caller received after paying.
   const creator = await findCreatorByTwilioNumber(env, called);
+  // Fix 7 (minimal voice change): a paused member's line never gathers a
+  // code and never bridges. No session exists yet here, so nothing to void.
+  if (creator && isMembershipPaused(creator)) {
+    return xml(`<Say>${PAUSED_CALLER_MESSAGE}</Say><Hangup/>`);
+  }
   const who = creator?.displayName ? ` with ${creator.displayName}` : '';
   return xml(
     `<Gather numDigits="6" action="/voice/verify?to=${encodeURIComponent(called)}" method="POST" timeout="15" finishOnKey="#">` +
@@ -1226,6 +1980,13 @@ async function handleVoiceVerify(request, env) {
   }
   const forward = s.forwardNumber || (await getCreator(env, s.creatorId))?.forwardNumber;
   if (!forward) return reject('This number is not taking calls right now. Goodbye.');
+  // Fix 7 (minimal voice change): if the member paused after this session was
+  // authorized, void the hold instead of capturing/bridging.
+  const sessionCreator = await getCreator(env, s.creatorId);
+  if (sessionCreator && isMembershipPaused(sessionCreator)) {
+    await voidSessionByRoom(env, s.room).catch(() => {});
+    return reject(PAUSED_CALLER_MESSAGE);
+  }
 
   // Spend the code so it can't be reused, then connect the two phones.
   s.used = true;
@@ -1270,6 +2031,7 @@ async function captureSessionByRoom(env, room) {
   s.completedAt = Date.now();
   await putSession(env, room, s);
   await clearCreatorActiveRoom(env, s.creatorId, room);
+  await maybeSendEarningsPrompt(env, s); // Fix 7: first-capture Keep it prompt
   if (s.mode === 'join' && s.memberId) {
     const m = await getCreator(env, s.memberId);
     if (m && !m.acquisitionCallUsed) {
@@ -1406,6 +2168,12 @@ async function handleCallStart(request, env) {
   if (s.token !== token) throw new Error('invalid token');
   if (s.callMode !== 'frontdesk') throw new Error('this call is not a front-desk call');
   if (s.status === 'voided' || s.status === 'completed') throw new Error('this call is already closed');
+  // Fix 7: paused = nobody bridges, on every delivery mode. Void the hold.
+  const fdCreator = await getCreator(env, s.creatorId);
+  if (fdCreator && isMembershipPaused(fdCreator)) {
+    await voidSessionByRoom(env, room).catch(() => {});
+    throw httpError(403, PAUSED_CALLER_MESSAGE);
+  }
   if (!s.paymentIntentId) return { ok: false, pending: true }; // payment webhook not in yet — retry
   if (s.dialStartedAt) return { ok: true, already: true };     // idempotent — don't double-ring
   if (!env.TWILIO_ACCOUNT_SID || !env.TWILIO_AUTH_TOKEN) throw new Error('calling is not switched on yet');
@@ -1466,6 +2234,13 @@ async function handleTwiml(request, env, path) {
     const form = await request.formData().catch(() => null);
     const digit = form ? (form.get('Digits') || '') : '';
     if (digit !== '1') return await handleTwiml(request, env, '/twiml/decline');
+    // Fix 7: re-check pause at accept time; void instead of capturing.
+    const accSession = await getSession(env, room);
+    const accCreator = accSession ? await getCreator(env, accSession.creatorId) : null;
+    if (accCreator && isMembershipPaused(accCreator)) {
+      await voidSessionByRoom(env, room).catch(() => {});
+      return xmlResp(`<Say>${PAUSED_CALLER_MESSAGE}</Say><Hangup/>`);
+    }
     // Member accepted → capture (idempotent) → bridge into the conference.
     await captureSessionByRoom(env, room).catch(() => {});
     return xmlResp(

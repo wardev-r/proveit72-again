@@ -498,6 +498,9 @@
       </div>
     </div>
 
+    <!-- Membership / Keep it (Fix 7) -->
+    <div id="membershipDock"></div>
+
     <!-- Incoming call (ringing) -->
     <div id="ringDock"></div>
 
@@ -557,14 +560,14 @@
         <div class="card-title">Price per call</div>
         <div class="price-display">
           <div class="price-big" id="priceDisplay">$—</div>
-          <div class="price-sub">per call · callers pay before connecting</div>
+          <div class="price-sub">Every member's first call is the $10 Proof Call. After that, your rate — $5 and up, no ceiling. Callers pay before connecting.</div>
         </div>
         <div class="slider-wrap">
-          <input type="range" id="priceSlider" min="5" max="72" step="1" value="20"
+          <input type="range" id="priceSlider" min="5" max="1000" step="1" value="20"
             oninput="onSliderInput(this.value)" />
           <div class="slider-labels">
             <span>$5</span>
-            <span>$72</span>
+            <span>no ceiling</span>
           </div>
         </div>
         <button class="btn-save" onclick="savePrice()">Save price</button>
@@ -604,9 +607,12 @@
     const clean = window.location.pathname + (params.toString() ? `?${params}` : '');
     window.history.replaceState(null, '', clean);
   }
+  // One header builder for both Fix 2 creator calls and Fix 7 membership
+  // calls (composition: the two builds each defined creatorHeaders; merged
+  // semantics — JSON content type by default, caller extras win, token last).
   function creatorHeaders(extra = {}) {
     const token = localStorage.getItem('72_creatorToken');
-    return token ? { ...extra, 'X-Creator-Token': token } : extra;
+    return { 'Content-Type': 'application/json', ...extra, ...(token ? { 'X-Creator-Token': token } : {}) };
   }
   function authFailed(res) {
     return res && (res.status === 401 || res.status === 403);
@@ -623,6 +629,7 @@
     }
 
     await loadCreator();
+    loadMembershipStatus();
     buildQR();
     renderCallHistory(MOCK_CALLS);
     checkPayoutStatus();
@@ -660,6 +667,137 @@
     }
   }
 
+  // ── Membership / Keep it (Fix 7) ──────────────────────────────────────────
+  // The trial cancels by default at day 30 unless the member taps Keep it.
+  // Keep it and Let it cancel are shown at equal prominence. Auth: the
+  // per-creator token from localStorage (Fix 2) when present.
+  function fmtMemberDate(iso) {
+    if (!iso) return '';
+    return new Date(iso).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
+  }
+
+  async function loadMembershipStatus() {
+    const dock = document.getElementById('membershipDock');
+    if (!dock || !userId || userId === 'demo') return;
+    if (params.get('keepit') === 'done') {
+      showToast("You're in. $7.20/mo starts at your next charge date — cancel is one tap.");
+    }
+    try {
+      const res = await fetch(`${WORKER_URL}/membership/status?userId=${encodeURIComponent(userId)}`, {
+        headers: creatorHeaders(),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d.error || 'status failed');
+      renderMembershipBanner(d);
+    } catch (_) {
+      dock.innerHTML = `
+        <div class="num-card">
+          <div class="num-info">
+            <div class="num-label">Membership</div>
+            <div class="num-sub">We could not load your membership status — this dashboard link may need a fresh token. Email support@velvetrope2you.com if it persists.</div>
+          </div>
+        </div>`;
+    }
+  }
+
+  function renderMembershipBanner(d) {
+    const dock = document.getElementById('membershipDock');
+    if (!dock) return;
+    const btnRow = `
+      <div style="display:flex;gap:8px;flex-shrink:0">
+        <button class="num-claim" id="keepItBtn">Keep it — $7.20/mo</button>
+        <button class="ring-decline" id="letItCancelBtn">Let it cancel</button>
+      </div>`;
+    let title = '', sub = '', buttons = '';
+    if (d.membershipStatus === 'trial') {
+      const earnings = parseFloat(d.lifetimeEarnings || '0');
+      if (d.keepItAt && !d.cancelAtPeriodEnd) {
+        title = "You're in";
+        sub = `$7.20/mo starts ${fmtMemberDate(d.trialEndsAt)}. We'll remind you 3 days before every charge, and cancel is one tap.`;
+        buttons = `<button class="ring-decline" id="letItCancelBtn">Let it cancel</button>`;
+      } else {
+        title = `Free month — ${d.trialDaysLeft} day${d.trialDaysLeft === 1 ? '' : 's'} left`;
+        sub = earnings > 0
+          ? `You just earned $${d.lifetimeEarnings} on 72. Tap Keep it to stay live after ${fmtMemberDate(d.trialEndsAt)} — $7.20/mo, cancel anytime. Or do nothing and it stops, $0 charged.`
+          : `Your free 72 month ends ${fmtMemberDate(d.trialEndsAt)}. Tap Keep it to stay live at $7.20/mo — or do nothing and it stops, $0 charged.`;
+        buttons = btnRow;
+      }
+    } else if (d.membershipStatus === 'active') {
+      if (d.cancelAtPeriodEnd) {
+        title = 'Membership stopping';
+        sub = `You're set to stop on ${fmtMemberDate(d.currentPeriodEnd)}. No further charges after that. Changed your mind?`;
+        buttons = `<button class="num-claim" id="keepItBtn">Keep it — $7.20/mo</button>`;
+      } else {
+        title = 'Membership active';
+        sub = d.nextCharge
+          ? `Your $7.20 72 membership renews ${fmtMemberDate(d.nextCharge.date)}. Cancel anytime before then — no charge if you do.`
+          : 'Your membership is active at $7.20/mo.';
+        buttons = `<button class="ring-decline" id="letItCancelBtn">Let it cancel</button>`;
+      }
+    } else if (d.membershipStatus === 'paused') {
+      title = 'Your line is paused';
+      sub = `Your 72 number is held until ${fmtMemberDate(d.graceEndsAt)}. Keep it to stay live — $7.20/mo, cancel anytime.`;
+      buttons = `<button class="num-claim" id="keepItBtn">Keep it — $7.20/mo</button>`;
+    } else if (d.membershipStatus === 'released') {
+      title = 'Your line has stopped';
+      sub = 'Your trial ended and the hold on your number has run out. Keep it to go live again — $7.20/mo, cancel anytime.';
+      buttons = `<button class="num-claim" id="keepItBtn">Keep it — $7.20/mo</button>`;
+    } else {
+      dock.innerHTML = '';
+      return;
+    }
+    dock.innerHTML = `
+      <div class="num-card">
+        <div class="num-info">
+          <div class="num-label">Membership</div>
+          <div class="num-value" style="font-size:1.1rem">${title}</div>
+          <div class="num-sub">${sub}</div>
+        </div>
+        ${buttons}
+      </div>`;
+    const kb = document.getElementById('keepItBtn');
+    if (kb) kb.onclick = keepIt;
+    const cb = document.getElementById('letItCancelBtn');
+    if (cb) cb.onclick = letItCancel;
+  }
+
+  async function keepIt() {
+    const btn = document.getElementById('keepItBtn');
+    if (btn) { btn.disabled = true; btn.textContent = 'One moment…'; }
+    try {
+      const res = await fetch(`${WORKER_URL}/membership/keep-it`, {
+        method: 'POST', headers: creatorHeaders(),
+        body: JSON.stringify({ userId }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d.error || 'failed');
+      if (d.url) { location.href = d.url; return; } // Stripe card-confirmation screen
+      showToast("You're in. $7.20/mo — cancel is one tap.");
+      loadMembershipStatus();
+    } catch (err) {
+      if (btn) { btn.disabled = false; btn.textContent = 'Keep it — $7.20/mo'; }
+      showToast(err.message || 'Could not complete Keep it — try again.', true);
+    }
+  }
+
+  async function letItCancel() {
+    const btn = document.getElementById('letItCancelBtn');
+    if (btn) { btn.disabled = true; }
+    try {
+      const res = await fetch(`${WORKER_URL}/membership/cancel`, {
+        method: 'POST', headers: creatorHeaders(),
+        body: JSON.stringify({ userId }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d.error || 'failed');
+      showToast(d.message || 'Done — no further charges.');
+      loadMembershipStatus();
+    } catch (err) {
+      if (btn) btn.disabled = false;
+      showToast(err.message || 'Could not cancel — try again.', true);
+    }
+  }
+
   // ── Your 72 number — claimed on request (not auto-provisioned) ──────────────
   function renderNumberDock() {
     const dock = document.getElementById('numberDock');
@@ -679,8 +817,8 @@
     dock.innerHTML = `
       <div class="num-card">
         <div class="num-info">
-          <div class="num-label">Your free 72 number</div>
-          <div class="num-sub">Claim the number people will call — included with your membership.</div>
+          <div class="num-label">Your 772 number</div>
+          <div class="num-sub">Real 772 number, rolling out to early members. Your link and QR work from day one.</div>
         </div>
         <button class="num-claim" id="claimNumber">Claim number →</button>
       </div>`;
@@ -833,7 +971,7 @@
         <div class="ring-pulse">📞</div>
         <div class="ring-info">
           <div class="ring-title">Incoming call${amount ? ` · $${amount}` : ''}</div>
-          <div class="ring-sub">Someone paid to reach you. You're paid the moment you accept and connect.</div>
+          <div class="ring-sub">Someone paid to reach you. Callers' cards are held, not charged — and released the moment a call fails to connect.</div>
         </div>
         <div class="ring-actions">
           <button class="ring-accept" id="ringAccept">Accept →</button>
@@ -876,6 +1014,12 @@
   async function savePrice() {
     const price = parseInt(document.getElementById('priceSlider').value, 10);
     const fb = document.getElementById('saveFeedback');
+    if (!(price >= 5)) {
+      fb.style.color = 'var(--red)';
+      fb.textContent = 'Rate must be $5 or more';
+      setTimeout(() => { fb.textContent = ''; fb.style.color = 'var(--green)'; }, 2500);
+      return;
+    }
     try {
       const res = await fetch(`${WORKER_URL}/creator/${userId}`, {
         method: 'PUT',

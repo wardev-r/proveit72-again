@@ -14,8 +14,13 @@
  *   POST /create-call-payment       Per-call payment with 28% platform fee
  *   POST /connect-onboard           Stripe Connect Express account creation
  *   GET  /dashboard-link            Stripe Express dashboard link
- *   GET  /creator/:id               Get creator profile
- *   PUT  /creator/:id               Update creator price/status
+ *   GET  /creator/:id               Get creator profile (full record needs
+ *                                   owner key or X-Creator-Token; otherwise
+ *                                   public fields only)
+ *   PUT  /creator/:id               Update creator price/status (owner key
+ *                                   or X-Creator-Token; routing numbers are
+ *                                   owner-key only)
+ *   POST /creator/:id/token         Mint/rotate a creator token (owner key)
  *   GET  /creators                  List all creators (owner only)
  *   POST /webhook                   Stripe webhook handler
  */
@@ -36,7 +41,7 @@ export default {
     const corsHeaders = {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Owner-Key',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Owner-Key, X-Creator-Token',
     };
 
     if (request.method === 'OPTIONS') {
@@ -104,7 +109,7 @@ export default {
       return json(result, 200, corsHeaders);
     } catch (err) {
       console.error('Worker error:', err.message);
-      return json({ error: err.message }, 500, corsHeaders);
+      return json({ error: err.message }, err.status || 500, corsHeaders);
     }
   },
 };
@@ -159,6 +164,92 @@ function randToken(len = 12) {
   crypto.getRandomValues(bytes);
   const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
   return Array.from(bytes, b => alphabet[b % 36]).join('');
+}
+
+// Error carrying an HTTP status, so auth failures return 401/403 instead of
+// collapsing into the generic 500. The top-level catch honors err.status.
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+// ─── Creator auth (Fix 2) ─────────────────────────────────────────────────────
+// Each creator record may carry creatorTokenHash: the SHA-256 hex digest of a
+// per-creator token. The plaintext token is shown exactly once (at mint or
+// signup issuance) and is never stored. The member dashboard sends it as the
+// X-Creator-Token header from localStorage. The owner key (X-Owner-Key)
+// remains the platform-level credential and is the only one allowed to touch
+// call-routing fields.
+
+const CREATOR_SENSITIVE_FIELDS = ['forwardNumber', 'twilioNumber', 'phoneNumber'];
+const CREATOR_PUBLIC_FIELDS = ['userId', 'username', 'displayName', 'pricePerCall', 'isOnline', 'callMode', 'bio'];
+
+// 32 random bytes, hex-encoded. Prefixed so a leaked value is recognizable.
+function newCreatorToken() {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return '72ct_' + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+// Constant-time string compare (lengths of hashes/keys are not secret here).
+function timingSafeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+// Owner auth for the creator-write path. Fails CLOSED: if OWNER_API_KEY is
+// unset, no request is owner-authenticated. (requireOwnerKey below keeps its
+// legacy fail-open behavior for its existing caller, GET /creators.)
+function isOwnerAuthed(request, env) {
+  if (!env.OWNER_API_KEY) return false;
+  const provided = request.headers.get('X-Owner-Key');
+  return !!provided && timingSafeEqual(provided, env.OWNER_API_KEY);
+}
+
+// Mint a fresh token for a creator record: returns { token, record } where
+// record carries only the hash. Rotating simply overwrites the hash, which
+// invalidates any previously issued token.
+async function mintCreatorTokenRecord(creator) {
+  const token = newCreatorToken();
+  const record = {
+    ...creator,
+    creatorTokenHash: await sha256Hex(token),
+    creatorTokenIssuedAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  return { token, record };
+}
+
+async function isCreatorTokenAuthed(request, creator) {
+  const provided = request.headers.get('X-Creator-Token');
+  if (!provided || !creator || !creator.creatorTokenHash) return false;
+  return timingSafeEqual(await sha256Hex(provided), creator.creatorTokenHash);
+}
+
+// Full record as returned to an authenticated owner/creator: everything
+// except the token hash, which never leaves the server.
+function creatorFullView(creator) {
+  const { creatorTokenHash, ...rest } = creator;
+  return rest;
+}
+
+// Public profile: only fields a caller-facing page needs. Never routing
+// numbers, phone, email, or any Stripe identifier.
+function creatorPublicView(creator) {
+  const view = {};
+  for (const key of CREATOR_PUBLIC_FIELDS) {
+    if (creator[key] !== undefined) view[key] = creator[key];
+  }
+  return view;
 }
 
 // ─── Route handlers ───────────────────────────────────────────────────────────
@@ -532,12 +623,16 @@ async function handleMembershipStart(request, env) {
   const backTo = handle ? `/call/${encodeURIComponent(handle)}` : '/';
 
   // Pre-create the member record (pending until the subscription is confirmed).
-  await putCreator(env, userId, {
+  // Issue the creator token now (hash only at rest); the plaintext rides back
+  // in this response alongside userId, the same channel that already carries
+  // the member's identifier to the signup client.
+  const { token: creatorToken, record: memberRecord } = await mintCreatorTokenRecord({
     userId, email, role: 'member',
     subscriptionStatus: 'pending',
     acquisitionCallUsed: false,
     createdAt: Date.now(), updatedAt: Date.now(),
   });
+  await putCreator(env, userId, memberRecord);
 
   const session = await stripe(env, 'POST', '/checkout/sessions', {
     mode: 'subscription',
@@ -558,7 +653,7 @@ async function handleMembershipStart(request, env) {
     metadata: { creator_id: userId, source: 'join-and-call' },
   });
 
-  return { url: session.url, userId };
+  return { url: session.url, userId, creatorToken };
 }
 
 // Confirm the membership synchronously on return (no webhook race), so the caller
@@ -577,15 +672,24 @@ async function handleMembershipConfirm(request, env) {
   }
   if (!active) throw new Error('membership not active yet');
 
-  await putCreator(env, userId, {
+  let confirmed = {
     ...member,
     stripeCustomerId: cs.customer || member.stripeCustomerId,
     subscriptionId: cs.subscription,
     subscriptionStatus: 'active_trial',
     subscriptionStarted: Date.now(),
     updatedAt: Date.now(),
-  });
-  return { ok: true, memberId: userId };
+  };
+  // The verified Stripe session is proof this is the member, so this is a
+  // safe place to hand the dashboard its token if the record has none yet
+  // (e.g. records created before tokens existed). Never rotate here: an
+  // existing token stays valid and is not re-shown.
+  let creatorToken;
+  if (!confirmed.creatorTokenHash) {
+    ({ token: creatorToken, record: confirmed } = await mintCreatorTokenRecord(confirmed));
+  }
+  await putCreator(env, userId, confirmed);
+  return { ok: true, memberId: userId, ...(creatorToken ? { creatorToken } : {}) };
 }
 
 // ─── Twilio number — a member's free number, provisioned ON REQUEST ───────────
@@ -659,17 +763,30 @@ async function handleConnectOnboard(request, env) {
     metadata: { user_id: userId, source: '72-platform' },
   });
 
+  // Issue a creator token with the record if it has none yet. The plaintext
+  // is delivered once: in this response and in the onboarding return_url,
+  // which lands on the member dashboard (it stores the token and strips it
+  // from the address bar). An existing token is never rotated here.
+  const existing = env.KV_72 ? await getCreator(env, userId) : null;
+  let creatorToken;
+  let tokenFields = {};
+  if (env.KV_72 && !existing?.creatorTokenHash) {
+    creatorToken = newCreatorToken();
+    tokenFields = { creatorTokenHash: await sha256Hex(creatorToken), creatorTokenIssuedAt: Date.now() };
+  }
+  const tokenParam = creatorToken ? `&token=${encodeURIComponent(creatorToken)}` : '';
+
   const link = await stripe(env, 'POST', '/account_links', {
     account: account.id,
     refresh_url: `${platformUrl}/72-app-dashboard.html?onboard=refresh&userId=${userId}`,
-    return_url: `${platformUrl}/72-app-dashboard.html?onboard=complete&userId=${userId}`,
+    return_url: `${platformUrl}/72-app-dashboard.html?onboard=complete&userId=${userId}${tokenParam}`,
     type: 'account_onboarding',
   });
 
   if (env.KV_72) {
-    const existing = await getCreator(env, userId);
     await putCreator(env, userId, {
       ...existing,
+      ...tokenFields,
       userId,
       email,
       stripeAccountId: account.id,
@@ -681,7 +798,7 @@ async function handleConnectOnboard(request, env) {
     });
   }
 
-  return { accountId: account.id, onboardingUrl: link.url };
+  return { accountId: account.id, onboardingUrl: link.url, ...(creatorToken ? { creatorToken } : {}) };
 }
 
 async function handleDashboardLink(request, env, url) {
@@ -701,39 +818,91 @@ async function handleListCreators(request, env) {
       return raw ? JSON.parse(raw) : null;
     })
   );
-  return { creators: creators.filter(Boolean), total: creators.length };
+  return { creators: creators.filter(Boolean).map(creatorFullView), total: creators.length };
 }
 
 async function handleCreatorRoute(request, env, path) {
   const segments = path.split('/').filter(Boolean);
   const userId = segments[1];
-  if (!userId) throw new Error('userId required');
+  if (!userId) throw new HttpError(400, 'userId required');
+
+  // POST /creator/:id/token — owner mints or rotates the creator's dashboard
+  // token. The plaintext is returned exactly once; only its SHA-256 hash is
+  // stored, so a KV leak does not hand out working tokens.
+  if (segments[2] === 'token') {
+    if (request.method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    if (!isOwnerAuthed(request, env)) throw new HttpError(401, 'Unauthorized');
+    const creator = await getCreator(env, userId);
+    if (!creator) throw new HttpError(404, 'Creator not found');
+    const { token, record } = await mintCreatorTokenRecord(creator);
+    await putCreator(env, userId, record);
+    return { ok: true, userId, creatorToken: token };
+  }
 
   if (request.method === 'GET') {
     const creator = await getCreator(env, userId);
-    if (!creator) throw new Error('Creator not found');
-    return creator;
+    if (!creator) throw new HttpError(404, 'Creator not found');
+    const ownerAuthed = isOwnerAuthed(request, env);
+    const tokenAuthed = await isCreatorTokenAuthed(request, creator);
+    if (ownerAuthed) {
+      // Auto-mint (Rob's mint-path choice, 2026-12-16): an owner touch on a
+      // tokenless record mints its token and returns the plaintext once, so
+      // existing members get dashboard links without a separate mint step.
+      // Never rotates an existing token; unauthenticated reads never mint.
+      if (!creator.creatorTokenHash) {
+        const { token, record } = await mintCreatorTokenRecord(creator);
+        await putCreator(env, userId, record);
+        return { ...creatorFullView(record), creatorToken: token };
+      }
+      return creatorFullView(creator);
+    }
+    if (tokenAuthed) return creatorFullView(creator);
+    // A presented-but-invalid token is an auth failure, not a downgrade to
+    // the public view — the dashboard needs to know its token is bad.
+    if (request.headers.get('X-Creator-Token')) throw new HttpError(401, 'Unauthorized');
+    return creatorPublicView(creator);
   }
 
   if (request.method === 'PUT') {
+    const existing = await getCreator(env, userId);
+    const ownerAuthed = isOwnerAuthed(request, env);
+    const tokenAuthed = await isCreatorTokenAuthed(request, existing);
+    if (!ownerAuthed && !tokenAuthed) throw new HttpError(401, 'Unauthorized');
+
     const body = await request.json();
+    // Call-routing fields decide where paid calls land; only the owner key
+    // may set them. A creator-token request that includes one is refused
+    // outright (403) rather than silently dropping the field.
+    if (!ownerAuthed && CREATOR_SENSITIVE_FIELDS.some((k) => k in body)) {
+      throw new HttpError(403, 'Routing numbers can only be changed with the owner key');
+    }
     const allowed = ['pricePerCall', 'isOnline', 'displayName', 'bio', 'phoneNumber', 'username', 'twilioNumber', 'forwardNumber', 'callMode'];
     const updates = {};
     for (const key of allowed) {
       if (key in body) updates[key] = body[key];
     }
-    if (updates.pricePerCall !== undefined) {
-      if (updates.pricePerCall < 5) {
-        throw new Error('Price must be at least $5');
-      }
+    if (updates.pricePerCall !== undefined && updates.pricePerCall < 5) {
+      throw new HttpError(400, 'Price must be at least $5');
     }
-    const existing = await getCreator(env, userId) || { userId };
-    const updated = { ...existing, ...updates, updatedAt: Date.now() };
+    // Owner key keeps the legacy upsert behavior; a creator token can only
+    // ever match an existing record, so token writes cannot create one.
+    const base = existing || { userId };
+    let updated = { ...base, ...updates, updatedAt: Date.now() };
+    // Auto-mint on owner touch (see GET): owner writes to a tokenless record
+    // mint its token and return the plaintext once.
+    let mintedToken;
+    if (ownerAuthed && !updated.creatorTokenHash) {
+      const minted = await mintCreatorTokenRecord(updated);
+      updated = minted.record;
+      mintedToken = minted.token;
+    }
     await putCreator(env, userId, updated);
-    return updated;
+    return mintedToken
+      ? { ...creatorFullView(updated), creatorToken: mintedToken }
+      : creatorFullView(updated);
   }
 
-  throw new Error('Method not allowed');
+  throw new HttpError(405, 'Method not allowed');
 }
 
 // ─── Webhook ──────────────────────────────────────────────────────────────────

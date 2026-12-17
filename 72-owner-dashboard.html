@@ -566,6 +566,7 @@
         </td>
         <td>
           <button class="action-btn" onclick="viewCreator('${c.userId}')">View</button>
+          <button class="action-btn" onclick="mintToken('${c.userId}')">Token</button>
         </td>
       </tr>
     `).join('');
@@ -592,6 +593,26 @@
 
   function viewCreator(userId) {
     window.open(`72-app-dashboard.html?userId=${userId}`, '_blank');
+  }
+
+  // Mint/rotate a member's dashboard token (Fix 2). The worker returns the
+  // plaintext once and stores only its hash; rotating invalidates the old
+  // token immediately, so send the new link before the member next opens
+  // their dashboard.
+  async function mintToken(userId) {
+    if (!confirm(`Mint a new dashboard token for ${userId}? Any previous token stops working.`)) return;
+    try {
+      const res = await fetch(`${WORKER_URL}/creator/${userId}/token`, {
+        method: 'POST',
+        headers: { 'X-Owner-Key': OWNER_KEY },
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok || !d.creatorToken) throw new Error(d.error || 'mint failed');
+      const link = `${window.location.origin}/72-app-dashboard.html?userId=${encodeURIComponent(userId)}&token=${encodeURIComponent(d.creatorToken)}`;
+      prompt('Send this one-time dashboard link to the member (shown once):', link);
+    } catch (err) {
+      alert(`Could not mint token: ${err.message}. Check OWNER_KEY.`);
+    }
   }
 
   // ── Charts ────────────────────────────────────────────────────────────────
@@ -671,7 +692,8 @@
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', 'X-Owner-Key': OWNER_KEY },
       body: JSON.stringify({ isOnline: false }),
-    }).then(() => {
+    }).then((res) => {
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       alert(`Creator ${userId} set offline.`);
       loadData();
     }).catch(() => alert('Failed. Check Worker URL and OWNER_KEY.'));

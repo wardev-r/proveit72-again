@@ -593,6 +593,25 @@
   const params = new URLSearchParams(window.location.search);
   const userId = params.get('userId') || localStorage.getItem('72_userId') || 'demo';
 
+  // ── Creator token (Fix 2) ───────────────────────────────────────────────────
+  // The worker requires this token for dashboard reads/writes on
+  // /creator/:id. It arrives once as ?token= (owner-minted link or Stripe
+  // onboarding return), is stored in localStorage, and is stripped from the
+  // address bar so it does not linger in history or shared screenshots.
+  if (params.get('token')) {
+    localStorage.setItem('72_creatorToken', params.get('token'));
+    params.delete('token');
+    const clean = window.location.pathname + (params.toString() ? `?${params}` : '');
+    window.history.replaceState(null, '', clean);
+  }
+  function creatorHeaders(extra = {}) {
+    const token = localStorage.getItem('72_creatorToken');
+    return token ? { ...extra, 'X-Creator-Token': token } : extra;
+  }
+  function authFailed(res) {
+    return res && (res.status === 401 || res.status === 403);
+  }
+
   // ── Boot ──────────────────────────────────────────────────────────────────
   async function boot() {
     // Handle onboarding redirect
@@ -633,6 +652,7 @@
       });
       const d = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(d.error || 'could not confirm membership');
+      if (d.creatorToken) localStorage.setItem('72_creatorToken', d.creatorToken);
       showToast('Welcome to 72! Your membership is active.');
     } catch (err) {
       showToast(`Payment went through, but activation did not finish: ${err.message}. ` +
@@ -700,10 +720,12 @@
   async function loadCreator() {
     // Try to load from worker; fall back to localStorage / defaults
     try {
-      const res = await fetch(`${WORKER_URL}/creator/${userId}`);
+      const res = await fetch(`${WORKER_URL}/creator/${userId}`, { headers: creatorHeaders() });
       if (res.ok) {
         creator = await res.json();
         localStorage.setItem('72_userId', userId);
+      } else if (authFailed(res)) {
+        showToast('This dashboard link has expired — ask for a fresh link to reconnect.', true);
       }
     } catch (_) {}
 
@@ -739,11 +761,12 @@
     setStatus(online);
     if (online) startRingWatch(); else { stopRingWatch(); clearRing(); }
     try {
-      await fetch(`${WORKER_URL}/creator/${userId}`, {
+      const res = await fetch(`${WORKER_URL}/creator/${userId}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: creatorHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ isOnline: online }),
       });
+      if (authFailed(res)) showToast('Could not update — this dashboard link has expired. Ask for a fresh link.', true);
     } catch (_) {}
   }
 
@@ -762,11 +785,12 @@
   async function setCallMode(mode){
     reflectCallMode(mode);
     try {
-      await fetch(`${WORKER_URL}/creator/${userId}`, {
+      const res = await fetch(`${WORKER_URL}/creator/${userId}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: creatorHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ callMode: mode }),
       });
+      if (authFailed(res)) showToast('Could not update — this dashboard link has expired. Ask for a fresh link.', true);
     } catch (_) {}
   }
 
@@ -786,7 +810,7 @@
 
   async function checkForCall() {
     try {
-      const res = await fetch(`${WORKER_URL}/creator/${userId}`);
+      const res = await fetch(`${WORKER_URL}/creator/${userId}`, { headers: creatorHeaders() });
       if (!res.ok) return;
       const c = await res.json();
       const room = c.activeRoom, token = c.activeRoomToken;
@@ -853,11 +877,12 @@
     const price = parseInt(document.getElementById('priceSlider').value, 10);
     const fb = document.getElementById('saveFeedback');
     try {
-      await fetch(`${WORKER_URL}/creator/${userId}`, {
+      const res = await fetch(`${WORKER_URL}/creator/${userId}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: creatorHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ pricePerCall: price }),
       });
+      if (!res.ok) throw new Error(authFailed(res) ? 'expired link' : 'save failed');
       fb.textContent = '✓ Price saved';
       setTimeout(() => { fb.textContent = ''; }, 2500);
     } catch (_) {

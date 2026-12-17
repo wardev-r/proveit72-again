@@ -277,6 +277,8 @@
       const data = await res.json();
       if (!res.ok || !data.url) throw new Error(data.error || 'join');
       if (data.userId) localStorage.setItem('72_userId', data.userId);
+      // Fix 2: keep the dashboard token issued with the new member record.
+      if (data.creatorToken) localStorage.setItem('72_creatorToken', data.creatorToken);
       location.href = data.url;
     } catch(_) {
       btn.disabled = false; btn.textContent = t;
@@ -296,6 +298,9 @@
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ userId: joined, sessionId: s }) });
       if (!res.ok) throw new Error();
+      // Fix 2: membership-confirm issues a token if the record has none yet.
+      const conf = await res.json().catch(() => ({}));
+      if (conf.creatorToken) localStorage.setItem('72_creatorToken', conf.creatorToken);
       await goCheckout('join', joined);
       return true;
     } catch(_) { return false; } // couldn't confirm → fall through; $10 still available

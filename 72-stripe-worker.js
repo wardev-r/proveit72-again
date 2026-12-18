@@ -351,7 +351,7 @@ async function handleCallInfo(request, env, path) {
 async function handleCallCheckout(request, env) {
   const { handle, mode, memberId, channel, callerNumber } = await request.json();
   if (!handle) throw new Error('handle is required');
-  const creator = await resolveCreatorByHandle(env, handle);
+  let creator = await resolveCreatorByHandle(env, handle);
   if (!creator) throw new Error('Creator not found');
   // Fix 7 paygate: a paused/released member's line refuses BEFORE any
   // Checkout Session exists, so no caller card is ever authorized.
@@ -1471,10 +1471,15 @@ async function handleCreatorRoute(request, env, path) {
   }
 
   if (request.method === 'GET') {
-    const creator = await getCreator(env, userId);
+    let creator = await getCreator(env, userId);
     if (!creator) throw new HttpError(404, 'Creator not found');
     const ownerAuthed = isOwnerAuthed(request, env);
     const tokenAuthed = await isCreatorTokenAuthed(request, creator);
+    // Authenticated reads sync Connect status from Stripe so a just-finished
+    // onboarding shows ready immediately, webhook or no webhook.
+    if ((ownerAuthed || tokenAuthed) && creator.stripeAccountId && creator.chargesEnabled !== true) {
+      creator = await syncConnectStatus(env, creator);
+    }
     if (ownerAuthed) {
       // Auto-mint (Rob's mint-path choice, 2026-12-16): an owner touch on a
       // tokenless record mints its token and returns the plaintext once, so
@@ -1551,7 +1556,14 @@ async function handleWebhook(request, env) {
   if (!env.STRIPE_WEBHOOK_SECRET || !sig) {
     return new Response('Webhook signature verification required', { status: 400 });
   }
-  const valid = await verifyWebhookSignature(body, sig, env.STRIPE_WEBHOOK_SECRET);
+  // Two endpoints deliver here: the platform endpoint (checkout, subscriptions,
+  // call payments) and the Connect endpoint (account.updated for member
+  // onboarding sync). Each has its own signing secret; accept either. The
+  // Connect secret is optional so the platform path never depends on it.
+  let valid = await verifyWebhookSignature(body, sig, env.STRIPE_WEBHOOK_SECRET);
+  if (!valid && env.STRIPE_WEBHOOK_SECRET_CONNECT) {
+    valid = await verifyWebhookSignature(body, sig, env.STRIPE_WEBHOOK_SECRET_CONNECT);
+  }
   if (!valid) {
     return new Response('Invalid signature', { status: 400 });
   }
@@ -1793,6 +1805,29 @@ async function onInvoicePaymentFailed(invoice, env) {
     updatedAt: Date.now(),
   };
   await sendMemberNotice(env, updated, 'payment-failed', { date: fmtDate(pendingPauseAt) });
+}
+
+// Synchronous Connect-status sync: fetch the account from Stripe and mirror
+// charges/payouts/onboarding flags into KV. Belt to the account.updated
+// webhook's suspenders — onboarding completion must never wait on webhook
+// delivery timing (or on Connect-endpoint configuration) to become visible.
+async function syncConnectStatus(env, creator) {
+  if (!creator || !creator.stripeAccountId || !env.STRIPE_SECRET_KEY) return creator;
+  try {
+    const account = await stripe(env, 'GET', `/accounts/${creator.stripeAccountId}`);
+    if (!account || account.error) return creator;
+    const updated = {
+      ...creator,
+      onboardingComplete: account.details_submitted,
+      chargesEnabled: account.charges_enabled,
+      payoutsEnabled: account.payouts_enabled,
+      updatedAt: Date.now(),
+    };
+    await putCreator(env, creator.userId, updated);
+    return updated;
+  } catch {
+    return creator;
+  }
 }
 
 async function onConnectAccountUpdated(account, env) {

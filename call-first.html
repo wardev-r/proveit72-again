@@ -157,8 +157,8 @@
         </div>
       </div>
 
-      <div class="pitch">Private paid access to <b>${esc(name)}</b>. First call is <b>${money(FIRST_CALL)}</b>.</div>
-      <div class="assure"><span class="k">${esc(name)} personally accepts</span> — if they don't pick up, you're not charged. No accepted call, no charge.</div>
+      <div class="pitch">Private paid access to <b>${esc(name)}</b>. First call is the <b>$10 Proof Call</b>.</div>
+      <div class="assure"><span class="k">${esc(name)} personally accepts</span> — if they don't pick up, you're not charged. Callers' cards are held, not charged — and released the moment a call fails to connect.</div>
 
       ${creatorCallMode === 'frontdesk' ? `<div class="fd-num">
         <label for="callerNum" style="display:block;font-size:.82rem;color:var(--muted);margin-bottom:6px">We call you — the number to ring:</label>
@@ -168,7 +168,7 @@
       </div>` : ''}
 
       <button class="btn" id="callBtn">
-        Call now — ${money(FIRST_CALL)}
+        Call now — $10 Proof Call
         <span class="sub">Pay, they accept, you're connected</span>
       </button>
 
@@ -178,8 +178,8 @@
         <div class="join-tag">17.2% covered</div>
         <h3>Join 72 before you call</h3>
         <ul>
-          <li>First month of membership <b>free</b></li>
-          <li>Your own 72 number <b>free</b></li>
+          <li>30 days free, no card to start. At day 30 it stops unless you tap Keep it.</li>
+          <li>Real 772 number, rolling out to early members. Your link and QR work from day one.</li>
           <li>We cover <b>17.2%</b> of this call</li>
         </ul>
         <div class="price-line">
@@ -254,7 +254,7 @@
     join.innerHTML = `
       <div class="join-tag">17.2% covered · new members</div>
       <h3>Start your free month, then call</h3>
-      <p style="font-size:.84rem;color:var(--muted);margin-bottom:12px">First month free · your own 72 number · we cover 17.2% of this call. $7.20/mo after — cancel anytime.</p>
+      <p style="font-size:.84rem;color:var(--muted);margin-bottom:12px">30 days free. No card to start. Then it stops — unless you tap Keep it. $7.20/mo after that. We never charge you for forgetting. Membership starts today. Your paid-call link and number are set up within a day. We cover 17.2% of this call.</p>
       <input id="joinEmail" type="email" placeholder="you@email.com" autocomplete="email"
         style="width:100%;padding:13px 14px;margin-bottom:10px;background:rgba(255,255,255,.06);border:1px solid var(--border);border-radius:var(--radius);color:var(--text);font-size:1rem;font-family:inherit;outline:none" />
       <button class="btn join-btn" id="joinGo">Start free month &amp; call — ${money(DISCOUNTED)} →</button>
@@ -277,6 +277,8 @@
       const data = await res.json();
       if (!res.ok || !data.url) throw new Error(data.error || 'join');
       if (data.userId) localStorage.setItem('72_userId', data.userId);
+      // Fix 2: keep the dashboard token issued with the new member record.
+      if (data.creatorToken) localStorage.setItem('72_creatorToken', data.creatorToken);
       location.href = data.url;
     } catch(_) {
       btn.disabled = false; btn.textContent = t;
@@ -296,6 +298,9 @@
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ userId: joined, sessionId: s }) });
       if (!res.ok) throw new Error();
+      // Fix 2: membership-confirm issues a token if the record has none yet.
+      const conf = await res.json().catch(() => ({}));
+      if (conf.creatorToken) localStorage.setItem('72_creatorToken', conf.creatorToken);
       await goCheckout('join', joined);
       return true;
     } catch(_) { return false; } // couldn't confirm → fall through; $10 still available

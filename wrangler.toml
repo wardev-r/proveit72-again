@@ -15,6 +15,12 @@ custom_domain = true
 binding = "KV_72"
 id = "0fb09e694dcc4b2fa5bab232724482f8"
 
+# Fix 7: daily reminder cron (Keep it reminders; handler dedupes via
+# lastReminderKey, so a missed or doubled run is harmless).
+# 14:17 UTC = 07:17 America/Phoenix (MST year-round).
+[triggers]
+crons = ["17 14 * * *"]
+
 [vars]
 # Non-secret config — secrets go via: wrangler secret put <NAME>
 

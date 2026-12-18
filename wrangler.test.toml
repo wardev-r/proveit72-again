@@ -8,4 +8,4 @@ workers_dev = true
 
 [[kv_namespaces]]
 binding = "KV_72"
-id = "0fb09e694dcc4b2fa5bab232724482f8"
+id = "7529deda87aa4fa2a0b9ad2fa8276eb2"

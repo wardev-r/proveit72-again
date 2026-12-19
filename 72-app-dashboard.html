@@ -435,6 +435,9 @@
     }
     .btn-payout:hover { background: var(--accent-light); }
   </style>
+  <link rel="manifest" href="manifest.json" />
+  <meta name="theme-color" content="#0a0a08" />
+  <link rel="icon" href="icon-72.svg" type="image/svg+xml" />
 </head>
 <body>
 
@@ -1158,5 +1161,6 @@
 </script>
 <div data-agant="backend" data-agant-class="agant-corner" data-agant-alt="the 72 agANT, running your line"></div>
 <script src="/agant.js"></script>
+<script>if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js').catch(()=>{});}</script>
 </body>
 </html>

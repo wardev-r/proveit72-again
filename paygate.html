@@ -69,6 +69,9 @@
   @media(max-width:640px){.tiers{grid-template-columns:1fr;gap:16px}.tier.featured{transform:none}}
   @media(max-width:520px){.row{grid-template-columns:1fr}.card,.paybox{padding:24px}}
 </style>
+  <link rel="manifest" href="manifest.json" />
+  <meta name="theme-color" content="#0a0a08" />
+  <link rel="icon" href="icon-72.svg" type="image/svg+xml" />
 </head>
 <body>
   <div class="wrap">
@@ -237,5 +240,6 @@ async function handlePgSubmit(e){
   "actions": []
 }
 </script>
+<script>if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js').catch(()=>{});}</script>
 </body>
 </html>
